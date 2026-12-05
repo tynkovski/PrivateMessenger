@@ -1,0 +1,1127 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use messenger_features::{AppState, Settings};
+use messenger_store::{NewMessageRecord, Store};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn test_app_with(mut settings: Settings) -> (axum::Router, AppState, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    settings.database_url = "sqlite::memory:".to_string();
+    settings.upload_dir = directory.path().join("uploads");
+    settings.cert_dir = directory.path().join("certs");
+    std::fs::create_dir_all(&settings.upload_dir).unwrap();
+    let store = Store::connect(&settings.database_url, 1).await.unwrap();
+    store.migrate().await.unwrap();
+    let state = AppState::new(store, settings);
+    let router = messenger_features::build(state.clone());
+    (router, state, directory)
+}
+
+async fn test_app() -> (axum::Router, tempfile::TempDir) {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (router, _state, directory) = test_app_with(settings).await;
+    (router, directory)
+}
+
+async fn call(router: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+fn json_request(method: &str, uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn register(router: &axum::Router, username: &str) -> (String, i64) {
+    let request = json_request(
+        "POST",
+        "/v1/auth/register",
+        None,
+        json!({
+            "username": username,
+            "password": "correct horse battery",
+            "device_id": format!("{username}-device"),
+            "device_name": "test device",
+        }),
+    );
+    let (status, body) = call(router, request).await;
+    assert_eq!(status, StatusCode::OK, "register failed: {body}");
+    (
+        body["access_token"].as_str().unwrap().to_string(),
+        body["user"]["id"].as_i64().unwrap(),
+    )
+}
+
+fn bearer(method: &str, uri: String, token: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn health_and_capabilities_are_public() {
+    let (router, _dir) = test_app().await;
+    let (status, body) = call(
+        &router,
+        Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["database"], "sqlite");
+
+    let (status, body) = call(
+        &router,
+        Request::builder()
+            .uri("/.well-known/messenger")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limits"]["upload_bytes"], 50_331_648);
+    assert_eq!(body["reactions"].as_array().unwrap().len(), 16);
+}
+
+#[tokio::test]
+async fn register_login_and_me() {
+    let (router, _dir) = test_app().await;
+    let (token, user_id) = register(&router, "alice").await;
+
+    let (status, body) = call(
+        &router,
+        json_request("GET", "/v1/users/me", Some(&token), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"], user_id);
+    assert_eq!(body["username"], "alice");
+
+    let request = json_request(
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({
+            "username": "ALICE",
+            "password": "correct horse battery",
+            "device_id": "alice-device",
+        }),
+    );
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    assert!(body["access_token"].as_str().is_some());
+
+    let request = json_request(
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"username": "alice", "password": "wrong-password"}),
+    );
+    let (status, _) = call(&router, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn direct_chats_are_not_unique_per_pair() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+
+    let mut chat_ids = Vec::new();
+    for _ in 0..2 {
+        let request = json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        );
+        let (status, body) = call(&router, request).await;
+        assert_eq!(status, StatusCode::CREATED, "create chat failed: {body}");
+        chat_ids.push(body["id"].as_i64().unwrap());
+    }
+    assert_ne!(chat_ids[0], chat_ids[1]);
+}
+
+#[tokio::test]
+async fn message_reaction_pin_flow() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let request = json_request(
+        "POST",
+        "/v1/chats",
+        Some(&alice),
+        json!({"kind": "direct", "member_ids": [bob_id]}),
+    );
+    let (status, chat) = call(&router, request).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let chat_id = chat["id"].as_i64().unwrap();
+
+    let request = json_request(
+        "POST",
+        &format!("/v1/chats/{chat_id}/messages"),
+        Some(&alice),
+        json!({"messages": [
+            {"client_id": "m1", "ciphertext": "Zmlyc3Q="},
+            {"client_id": "m2", "ciphertext": "c2Vjb25k"}
+        ]}),
+    );
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK, "send failed: {body}");
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let first_id = messages[0]["id"].as_i64().unwrap();
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/v1/messages/{first_id}/reactions/%E2%9D%A4%EF%B8%8F"
+        ))
+        .header("authorization", format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK, "reaction failed: {body}");
+    assert_eq!(body["reactions"][0]["emoji"], "❤");
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/messages/{first_id}/reactions/%F0%9F%8D%95"))
+        .header("authorization", format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(&router, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &router,
+        bearer("POST", format!("/v1/messages/{first_id}/pin"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/pins"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+    let request = json_request(
+        "PATCH",
+        &format!("/v1/messages/{first_id}"),
+        Some(&alice),
+        json!({"ciphertext": "ZWRpdGVk"}),
+    );
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK, "edit failed: {body}");
+    assert_eq!(body["ciphertext"], "ZWRpdGVk");
+    assert!(body["edited_at"].as_i64().is_some());
+
+    let (status, _) = call(
+        &router,
+        bearer("DELETE", format!("/v1/messages/{first_id}"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == first_id)
+        .unwrap()
+        .clone();
+    assert!(first["deleted_at"].as_i64().is_some());
+    assert_eq!(first["ciphertext"], "");
+}
+
+#[tokio::test]
+async fn outsiders_cannot_read_a_chat() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let (mallory, _) = register(&router, "mallory").await;
+
+    let (_, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    let chat_id = chat["id"].as_i64().unwrap();
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&mallory),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn privacy_hides_users_from_search() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, _) = register(&router, "bob").await;
+
+    let (status, body) = call(
+        &router,
+        json_request("GET", "/v1/users/search?q=bob", Some(&alice), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 1);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            "/v1/users/me/privacy",
+            Some(&bob),
+            json!({"search": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &router,
+        json_request("GET", "/v1/users/search?q=bob", Some(&alice), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn group_roles_and_ownership_transfer() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (_, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "Team", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    let chat_id = chat["id"].as_i64().unwrap();
+    assert_eq!(chat["role"], "owner");
+
+    // Owner cannot leave without transferring ownership.
+    let (status, _) = call(
+        &router,
+        bearer("POST", format!("/v1/chats/{chat_id}/leave"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/members/{bob_id}/role"),
+            Some(&alice),
+            json!({"role": "moderator"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/transfer"),
+            Some(&alice),
+            json!({"user_id": bob_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, detail) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(detail["owner_id"], bob_id);
+    assert_eq!(detail["role"], "owner");
+    assert_ne!(alice_id, bob_id);
+}
+
+#[tokio::test]
+async fn e2ee_bundle_consumes_one_time_prekey() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let _ = register(&router, "bob").await;
+
+    let request = json_request(
+        "PUT",
+        "/v1/e2ee/keys",
+        Some(&alice),
+        json!({
+            "identity_key": base64_of(33, 3),
+            "registration_id": 42,
+            "signed_prekey_id": 7,
+            "signed_prekey": base64_of(32, 1),
+            "signed_prekey_signature": base64_of(64, 2),
+            "one_time_prekeys": [
+                {"id": 1, "public_key": base64_of(32, 4)},
+            ],
+        }),
+    );
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "key upload failed: {body}");
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/e2ee/devices/{alice_id}?device_id=alice-device"),
+            Some(&alice),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["registration_id"], 42);
+
+    let uri = format!("/v1/e2ee/bundle/{alice_id}?device_id=alice-device");
+    let (status, body) = call(
+        &router,
+        json_request("GET", &uri, Some(&alice), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["one_time_prekey"].is_object());
+
+    let (status, body) = call(
+        &router,
+        json_request("GET", &uri, Some(&alice), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["one_time_prekey"].is_null());
+}
+
+fn base64_of(length: usize, fill: u8) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(vec![fill; length])
+}
+
+#[tokio::test]
+async fn ws_ticket_is_issued() {
+    let (router, _dir) = test_app().await;
+    let (token, _) = register(&router, "alice").await;
+    let (status, body) = call(
+        &router,
+        json_request("POST", "/v1/ws/ticket", Some(&token), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket failed: {body}");
+    assert!(
+        body["ticket"]
+            .as_str()
+            .map(|value| value.len() >= 32)
+            .unwrap_or(false)
+    );
+    assert_eq!(body["expires_in"], 60);
+}
+
+#[tokio::test]
+async fn new_group_members_do_not_see_old_history() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (_, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "History", "member_ids": []}),
+        ),
+    )
+    .await;
+    let chat_id = chat["id"].as_i64().unwrap();
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "old", "ciphertext": "b2xk"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Make sure the message timestamp is strictly before the join timestamp.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&alice),
+            json!({"user_id": bob_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["messages"].as_array().unwrap().is_empty());
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+    let (status, body) = call(
+        &router,
+        json_request("GET", "/v1/e2ee/pending", Some(&bob), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn new_group_members_cannot_act_on_old_messages() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (_, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "Actions", "member_ids": []}),
+        ),
+    )
+    .await;
+    let chat_id = chat["id"].as_i64().unwrap();
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "old", "ciphertext": "b2xk"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let old_id = body["messages"][0]["id"].as_i64().unwrap();
+
+    // Make sure the target predates bob's join timestamp.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&alice),
+            json!({"user_id": bob_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // A reaction on a message from before the join is reported as missing.
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/v1/messages/{old_id}/reactions/%E2%9D%A4%EF%B8%8F"
+        ))
+        .header("authorization", format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(&router, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Listing reactions on it is hidden too.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/messages/{old_id}/reactions"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Replying to an invisible message is rejected as a bad request.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            json!({"messages": [{"client_id": "reply", "ciphertext": "cmVwbHk=", "reply_to": old_id}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Even a privileged new member cannot pin pre-join history.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/members/{bob_id}/role"),
+            Some(&alice),
+            json!({"role": "admin"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = call(
+        &router,
+        bearer("POST", format!("/v1/messages/{old_id}/pin"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A message sent after the join remains fully usable.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "new", "ciphertext": "bmV3"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let new_id = body["messages"][0]["id"].as_i64().unwrap();
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/v1/messages/{new_id}/reactions/%E2%9D%A4%EF%B8%8F"
+        ))
+        .header("authorization", format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK, "reaction failed: {body}");
+    assert_eq!(body["reactions"][0]["emoji"], "❤");
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the security fixes.
+// ---------------------------------------------------------------------------
+
+fn multipart_request(
+    uri: &str,
+    token: &str,
+    chat_id: i64,
+    file_name: &str,
+    content: &[u8],
+) -> Request<Body> {
+    let boundary = "messenger-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(content);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bootstrap_creates_admin_when_absent() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        default_admin_username: Some("root".to_string()),
+        default_admin_password: Some("correct horse battery".to_string()),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    messenger_features::bootstrap_admin(&state).await.unwrap();
+    let user = state.store.user_by_login("root").await.unwrap().unwrap();
+    assert!(user.is_admin());
+}
+
+#[tokio::test]
+async fn bootstrap_does_not_promote_existing_user_and_keeps_login_reserved() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        default_admin_username: Some("admin".to_string()),
+        default_admin_password: Some("correct horse battery".to_string()),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    // A regular account already owns the bootstrap name.
+    state
+        .store
+        .create_user("admin", "admin", "hash", "Admin", false)
+        .await
+        .unwrap();
+
+    messenger_features::bootstrap_admin(&state).await.unwrap();
+    let user = state.store.user_by_login("admin").await.unwrap().unwrap();
+    assert!(!user.is_admin(), "existing user must not be promoted");
+
+    // Deleting the account keeps the login reserved so it can't be re-registered.
+    state.store.soft_delete_user(user.id).await.unwrap();
+    assert!(state.store.user_by_login("admin").await.unwrap().is_some());
+    assert!(
+        state
+            .store
+            .create_user("admin", "admin", "hash", "Admin", false)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn blocked_user_cannot_be_added_to_group() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/users/{bob_id}/block"),
+            Some(&alice),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "Blocked", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+}
+
+#[tokio::test]
+async fn group_member_limit_is_enforced() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        max_group_members: 2,
+        ..Settings::default()
+    };
+    let (router, _state, _dir) = test_app_with(settings).await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let (_, carol_id) = register(&router, "carol").await;
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "Too big", "member_ids": [bob_id, carol_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    // A group exactly at the limit is still allowed.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "At limit", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+}
+
+#[tokio::test]
+async fn refresh_token_reuse_revokes_session() {
+    let (router, _dir) = test_app().await;
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/auth/register",
+            None,
+            json!({"username": "alice", "password": "correct horse battery", "device_id": "alice-device"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register failed: {body}");
+    let refresh0 = body["refresh_token"].as_str().unwrap().to_string();
+
+    // A single rotation succeeds and yields a new access token.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/auth/refresh",
+            None,
+            json!({"refresh_token": refresh0.clone()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refresh failed: {body}");
+    let access1 = body["access_token"].as_str().unwrap().to_string();
+
+    // Replaying the rotated-away token is detected and revokes the session.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/auth/refresh",
+            None,
+            json!({"refresh_token": refresh0}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The previously valid access token no longer works.
+    let (status, _) = call(
+        &router,
+        json_request("GET", "/v1/users/me", Some(&access1), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn rejected_upload_requires_membership_and_leaves_no_file() {
+    let (router, dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, _) = register(&router, "bob").await;
+    let (_, carol_id) = register(&router, "carol").await;
+
+    // bob <-> carol chat; alice is not a member of it.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&bob),
+            json!({"kind": "direct", "member_ids": [carol_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let chat_id = body["id"].as_i64().unwrap();
+
+    let (status, body) = call(
+        &router,
+        multipart_request("/v1/files", &alice, chat_id, "x.bin", b"hello"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    let uploads = dir.path().join("uploads");
+    assert_eq!(
+        std::fs::read_dir(&uploads).unwrap().count(),
+        0,
+        "a rejected upload must not leave a file behind"
+    );
+}
+
+#[tokio::test]
+async fn upload_succeeds_for_member() {
+    let (router, dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let chat_id = body["id"].as_i64().unwrap();
+
+    let (status, body) = call(
+        &router,
+        multipart_request("/v1/files", &alice, chat_id, "x.bin", b"hello world"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["size"], 11);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("uploads"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn bulk_insert_rolls_back_on_failure() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    let user_id = state
+        .store
+        .create_user("alice", "alice", "hash", "Alice", false)
+        .await
+        .unwrap();
+    let chat_id = state
+        .store
+        .create_chat("group", "G", user_id, &[])
+        .await
+        .unwrap();
+
+    let messages = vec![
+        NewMessageRecord {
+            client_id: Some("a".to_string()),
+            ciphertext: "x".to_string(),
+            content_type: "text".to_string(),
+            sender_key_id: None,
+            reply_to: None,
+            attachment_ids: vec![],
+        },
+        NewMessageRecord {
+            client_id: Some("b".to_string()),
+            ciphertext: "y".to_string(),
+            content_type: "text".to_string(),
+            sender_key_id: None,
+            reply_to: None,
+            // A missing file makes the bind step fail mid-batch.
+            attachment_ids: vec![999_999],
+        },
+    ];
+    assert!(
+        state
+            .store
+            .insert_messages_batch(chat_id, user_id, 0, &messages)
+            .await
+            .is_err()
+    );
+
+    let page = state
+        .store
+        .messages_page(chat_id, 10, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        page.is_empty(),
+        "a failed batch must not leave partial inserts"
+    );
+}
+
+#[tokio::test]
+async fn e2ee_sender_keys_are_bound_to_the_session_device() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let chat_id = body["id"].as_i64().unwrap();
+
+    // The session's device is `alice-device`; asking for another device's keys
+    // is rejected.
+    let (status, _) = call(
+        &router,
+        bearer(
+            "GET",
+            format!("/v1/e2ee/chats/{chat_id}/sender-keys?device_id=bob-device"),
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = call(
+        &router,
+        bearer(
+            "GET",
+            format!("/v1/e2ee/chats/{chat_id}/sender-keys?device_id=alice-device"),
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn e2ee_device_keys_require_a_shared_chat() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let (carol, _) = register(&router, "carol").await;
+
+    // alice <-> bob share a chat; carol shares nothing.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Bob shares a chat with alice: allowed (an empty key list is fine).
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/e2ee/devices/{alice_id}"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Carol shares nothing with alice: forbidden.
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/e2ee/devices/{alice_id}"), &carol),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

@@ -1,0 +1,72 @@
+services:
+  messenger:
+    build: .
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///data/messenger.db}
+      UPLOAD_DIR: /data/uploads
+      CERT_DIR: /data/certs
+      HOST: 0.0.0.0
+      PORT: 30300
+      TLS: ${TLS:-false}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-50331648}
+      MAX_GROUP_MEMBERS: ${MAX_GROUP_MEMBERS:-500}
+      MAX_STORAGE_BYTES_PER_USER: ${MAX_STORAGE_BYTES_PER_USER:-1073741824}
+      RATE_LIMIT_UPLOAD_PER_HOUR: ${RATE_LIMIT_UPLOAD_PER_HOUR:-60}
+      RATE_LIMIT_WS_FRAMES_PER_MIN: ${RATE_LIMIT_WS_FRAMES_PER_MIN:-240}
+      HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-30}
+      WS_MAX_CONNECTIONS_PER_USER: ${WS_MAX_CONNECTIONS_PER_USER:-8}
+      WS_MAX_CONNECTIONS_TOTAL: ${WS_MAX_CONNECTIONS_TOTAL:-10000}
+      WS_CHANNEL_CAPACITY: ${WS_CHANNEL_CAPACITY:-256}
+      WS_IDLE_TIMEOUT_SECONDS: ${WS_IDLE_TIMEOUT_SECONDS:-120}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:-}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-}
+      BOOTSTRAP_FORCE_PROMOTE: ${BOOTSTRAP_FORCE_PROMOTE:-false}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./data:/data
+    ports:
+      # Bind to loopback by default; put a TLS reverse proxy in front for
+      # public access, or change to "30300:30300" deliberately.
+      - "127.0.0.1:30300:30300"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          if [ "$${TLS:-false}" = "true" ] || [ "$${TLS:-false}" = "1" ]; then
+          curl -kfsS https://127.0.0.1:30300/health; else
+          curl -fsS http://127.0.0.1:30300/health; fi
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: messenger
+      POSTGRES_USER: messenger
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  coturn:
+    image: coturn/coturn
+    profiles: ["turn"]
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --log-file=stdout
+      - --lt-cred-mech
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?set TURN_SECRET in .env}
+      - --realm=${TURN_REALM:-messenger}
+
+volumes:
+  pgdata: {}

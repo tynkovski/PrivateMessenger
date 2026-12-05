@@ -1,0 +1,38 @@
+//! Shared numeric limits.
+//!
+//! Keeping them here stops magic numbers from drifting between HTTP handlers,
+//! the store and the capability document.
+
+/// Avatars a user may keep in their gallery.
+pub const MAX_AVATARS_PER_USER: i64 = 20;
+
+/// One-time prekeys accepted in a single `PUT /v1/e2ee/keys`.
+pub const MAX_ONE_TIME_PREKEYS_PER_UPLOAD: usize = 1_000;
+
+/// Sender-key distributions accepted in a single upload.
+pub const MAX_SENDER_KEY_DISTRIBUTIONS: usize = 1_000;
+
+/// Upper bound for one opaque sender-key blob.
+pub const MAX_SENDER_KEY_BLOB_BYTES: usize = 64 * 1024;
+
+/// Pinned messages returned per chat.
+pub const MAX_PINNED_MESSAGES: i64 = 100;
+
+pub const MAX_CLIENT_ID_LEN: usize = 128;
+pub const MAX_DEVICE_ID_LEN: usize = 128;
+pub const MAX_DEVICE_NAME_CHARS: usize = 64;
+pub const MAX_CONTENT_TYPE_LEN: usize = 32;
+pub const MAX_SENDER_KEY_ID_LEN: usize = 256;
+pub const MAX_CHAT_TITLE_CHARS: usize = 64;
+pub const MAX_SEARCH_QUERY_CHARS: usize = 64;
+
+pub const DEFAULT_PAGE_SIZE: i64 = 50;
+pub const MAX_PAGE_SIZE: i64 = 100;
+
+pub const DEFAULT_SEARCH_RESULTS: i64 = 20;
+pub const MAX_SEARCH_RESULTS: i64 = 50;
+
+pub const DEFAULT_PENDING_LIMIT: i64 = 100;
+pub const MAX_PENDING_LIMIT: i64 = 500;
+
+pub const MAX_ADMIN_LIST: i64 = 200;

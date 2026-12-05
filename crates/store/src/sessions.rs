@@ -1,0 +1,210 @@
+//! Devices, sessions and refresh-token rotation.
+
+use crate::models::{DeviceRow, SessionAuthRow, SessionListRow};
+use crate::{Store, StoreError, map_db_error};
+
+fn now() -> i64 {
+    messenger_domain::now_ms()
+}
+
+impl Store {
+    pub async fn upsert_device(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        name: &str,
+    ) -> Result<i64, StoreError> {
+        let sql = self.sql(
+            "INSERT INTO devices (user_id, device_id, name, created_at, last_seen) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(user_id, device_id) DO UPDATE SET \
+             name = excluded.name, last_seen = excluded.last_seen RETURNING id",
+        );
+        let timestamp = now();
+        sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(user_id)
+            .bind(device_id.to_string())
+            .bind(name.to_string())
+            .bind(timestamp)
+            .bind(timestamp)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db_error)
+    }
+
+    pub async fn device_by_pk(&self, device_pk: i64) -> Result<Option<DeviceRow>, StoreError> {
+        let sql = self.sql("SELECT * FROM devices WHERE id = ? LIMIT 1");
+        Ok(sqlx::query_as::<sqlx::Any, DeviceRow>(&sql)
+            .bind(device_pk)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn device_pk(
+        &self,
+        user_id: i64,
+        device_id: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let sql = self.sql("SELECT id FROM devices WHERE user_id = ? AND device_id = ? LIMIT 1");
+        Ok(sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(user_id)
+            .bind(device_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn touch_device(&self, device_pk: i64) -> Result<(), StoreError> {
+        let sql = self.sql("UPDATE devices SET last_seen = ? WHERE id = ?");
+        sqlx::query(&sql)
+            .bind(now())
+            .bind(device_pk)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_session(
+        &self,
+        user_id: i64,
+        device_pk: i64,
+        refresh_hash: &str,
+        expires_at: i64,
+    ) -> Result<i64, StoreError> {
+        let sql = self.sql(
+            "INSERT INTO sessions (user_id, device_pk, refresh_hash, created_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?) RETURNING id",
+        );
+        sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(user_id)
+            .bind(device_pk)
+            .bind(refresh_hash.to_string())
+            .bind(now())
+            .bind(expires_at)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db_error)
+    }
+
+    const SESSION_SELECT: &'static str = "SELECT s.id, s.user_id, s.device_pk, s.refresh_hash, s.created_at, s.expires_at, \
+         s.revoked_at, d.device_id AS device_external_id, d.name AS device_name, \
+         d.last_seen AS device_last_seen \
+         FROM sessions s JOIN devices d ON d.id = s.device_pk";
+
+    pub async fn session_by_id(&self, id: i64) -> Result<Option<SessionAuthRow>, StoreError> {
+        let query = format!("{} WHERE s.id = ? LIMIT 1", Self::SESSION_SELECT);
+        let sql = self.sql(&query);
+        Ok(sqlx::query_as::<sqlx::Any, SessionAuthRow>(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn session_by_refresh_hash(
+        &self,
+        refresh_hash: &str,
+    ) -> Result<Option<SessionAuthRow>, StoreError> {
+        let query = format!("{} WHERE s.refresh_hash = ? LIMIT 1", Self::SESSION_SELECT);
+        let sql = self.sql(&query);
+        Ok(sqlx::query_as::<sqlx::Any, SessionAuthRow>(&sql)
+            .bind(refresh_hash.to_string())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Looks a session up by the token it *previously* rotated away from.
+    /// A hit means the token is being replayed.
+    pub async fn session_by_prev_refresh_hash(
+        &self,
+        refresh_hash: &str,
+    ) -> Result<Option<SessionAuthRow>, StoreError> {
+        let query = format!(
+            "{} WHERE s.prev_refresh_hash = ? LIMIT 1",
+            Self::SESSION_SELECT
+        );
+        let sql = self.sql(&query);
+        Ok(sqlx::query_as::<sqlx::Any, SessionAuthRow>(&sql)
+            .bind(refresh_hash.to_string())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn rotate_session(
+        &self,
+        id: i64,
+        refresh_hash: &str,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        // Remember the old hash (column RHS reads the pre-update value) so a
+        // replay of it can be detected later.
+        let sql = self.sql(
+            "UPDATE sessions SET prev_refresh_hash = refresh_hash, refresh_hash = ?, \
+             expires_at = ?, rotated_at = ? WHERE id = ?",
+        );
+        sqlx::query(&sql)
+            .bind(refresh_hash.to_string())
+            .bind(expires_at)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_session(&self, user_id: i64, id: i64) -> Result<(), StoreError> {
+        let sql = self.sql("UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?");
+        sqlx::query(&sql)
+            .bind(now())
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_all_sessions(
+        &self,
+        user_id: i64,
+        except: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let timestamp = now();
+        match except {
+            Some(keep) => {
+                let sql = self.sql(
+                    "UPDATE sessions SET revoked_at = ? \
+                     WHERE user_id = ? AND revoked_at IS NULL AND id <> ?",
+                );
+                sqlx::query(&sql)
+                    .bind(timestamp)
+                    .bind(user_id)
+                    .bind(keep)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            None => {
+                let sql = self.sql(
+                    "UPDATE sessions SET revoked_at = ? \
+                     WHERE user_id = ? AND revoked_at IS NULL",
+                );
+                sqlx::query(&sql)
+                    .bind(timestamp)
+                    .bind(user_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_sessions(&self, user_id: i64) -> Result<Vec<SessionListRow>, StoreError> {
+        let sql = self.sql(
+            "SELECT s.id, d.device_id AS device_id, d.name AS device_name, \
+             s.created_at, s.expires_at, d.last_seen AS last_seen \
+             FROM sessions s JOIN devices d ON d.id = s.device_pk \
+             WHERE s.user_id = ? AND s.revoked_at IS NULL ORDER BY s.created_at DESC",
+        );
+        Ok(sqlx::query_as::<sqlx::Any, SessionListRow>(&sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+}

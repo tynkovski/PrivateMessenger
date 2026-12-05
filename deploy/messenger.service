@@ -1,0 +1,20 @@
+[Unit]
+Description=Messenger backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/messenger/env
+ExecStart=/usr/local/bin/messenger serve
+StateDirectory=messenger
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/messenger
+
+[Install]
+WantedBy=multi-user.target

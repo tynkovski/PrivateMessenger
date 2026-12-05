@@ -1,0 +1,267 @@
+//! Row types mirroring the database schema.
+
+use messenger_domain::{ChatKind, ChatRole};
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    pub username_lower: String,
+    pub password_hash: String,
+    pub display_name: String,
+    pub bio: String,
+    pub avatar_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub suspended_until: Option<i64>,
+    pub is_admin: i64,
+    pub privacy_avatar: i64,
+    pub privacy_bio: i64,
+    pub privacy_presence: i64,
+    pub privacy_last_seen: i64,
+    pub privacy_read_receipts: i64,
+    pub privacy_search: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrivacyFlags {
+    pub avatar: bool,
+    pub bio: bool,
+    pub presence: bool,
+    pub last_seen: bool,
+    pub read_receipts: bool,
+    pub search: bool,
+}
+
+impl UserRow {
+    pub fn is_admin(&self) -> bool {
+        self.is_admin != 0
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+
+    pub fn is_suspended(&self, now: i64) -> bool {
+        self.suspended_until
+            .map(|until| until > now)
+            .unwrap_or(false)
+    }
+
+    pub fn privacy(&self) -> PrivacyFlags {
+        PrivacyFlags {
+            avatar: self.privacy_avatar != 0,
+            bio: self.privacy_bio != 0,
+            presence: self.privacy_presence != 0,
+            last_seen: self.privacy_last_seen != 0,
+            read_receipts: self.privacy_read_receipts != 0,
+            search: self.privacy_search != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeviceRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub device_id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionAuthRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub device_pk: i64,
+    pub refresh_hash: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    pub device_external_id: String,
+    pub device_name: String,
+    pub device_last_seen: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionListRow {
+    pub id: i64,
+    pub device_id: String,
+    pub device_name: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChatRow {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub avatar_id: Option<i64>,
+    pub owner_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+impl ChatRow {
+    pub fn kind(&self) -> ChatKind {
+        ChatKind::parse(&self.kind).unwrap_or(ChatKind::Group)
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChatListRow {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub avatar_id: Option<i64>,
+    pub owner_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub role: String,
+    pub member_count: i64,
+}
+
+impl ChatListRow {
+    pub fn kind(&self) -> ChatKind {
+        ChatKind::parse(&self.kind).unwrap_or(ChatKind::Group)
+    }
+
+    pub fn role(&self) -> ChatRole {
+        ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MemberOnlyRow {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub role: String,
+    pub joined_at: i64,
+}
+
+impl MemberOnlyRow {
+    pub fn role(&self) -> ChatRole {
+        ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MemberRow {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub role: String,
+    pub joined_at: i64,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_id: Option<i64>,
+    pub privacy_avatar: i64,
+    pub privacy_presence: i64,
+}
+
+impl MemberRow {
+    pub fn role(&self) -> ChatRole {
+        ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MessageRow {
+    pub id: i64,
+    pub chat_id: i64,
+    pub sender_id: i64,
+    pub client_id: Option<String>,
+    pub ciphertext: String,
+    pub content_type: String,
+    pub sender_key_id: Option<String>,
+    pub reply_to: Option<i64>,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+    pub pinned_at: Option<i64>,
+    pub pinned_by: Option<i64>,
+}
+
+impl MessageRow {
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MessageAttachmentRow {
+    pub message_id: i64,
+    pub file_id: i64,
+    pub owner_id: i64,
+    pub kind: String,
+    pub storage_name: String,
+    pub original_name: String,
+    pub content_type: String,
+    pub size: i64,
+    pub chat_id: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReactionRow {
+    pub message_id: i64,
+    pub user_id: i64,
+    pub emoji: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FileRow {
+    pub id: i64,
+    pub owner_id: i64,
+    pub kind: String,
+    pub storage_name: String,
+    pub original_name: String,
+    pub content_type: String,
+    pub size: i64,
+    pub chat_id: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BlockRow {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeviceKeysRow {
+    pub user_id: i64,
+    pub device_pk: i64,
+    pub device_id: String,
+    pub identity_key: String,
+    pub registration_id: i64,
+    pub signed_prekey_id: i64,
+    pub signed_prekey: String,
+    pub signed_prekey_sig: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PreKeyRow {
+    pub key_id: i64,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SenderKeyRow {
+    pub sender_user_id: i64,
+    pub sender_device_id: String,
+    pub blob: String,
+}

@@ -1,0 +1,209 @@
+# PrivateMessenger
+
+Backend for a private messenger built on the **opaque-server E2EE** model
+(RUST-PLAN.md §1): clients encrypt everything end-to-end, the server stores and
+forwards ciphertext plus routing metadata only. The server never holds private
+keys and cannot read messages.
+
+Rust workspace: `axum` + `sqlx`, SQLite or PostgreSQL, REST + WebSocket, JWT
+sessions, file uploads, avatars, TURN credentials, and E2EE key/sender-key
+distribution endpoints.
+
+## What is implemented
+
+| Area | Status |
+|---|---|
+| Auth | register, login, refresh rotation, logout, session list/revoke |
+| Users | profile, bio, 6 privacy flags, block/unblock, search, account deletion |
+| Chats | 1:1 (many chats per pair), groups, roles, add/remove, leave, ownership transfer |
+| Messages | bulk create (idempotent via `client_id`), edit, delete, reply, pin, cursors |
+| Reactions | exactly 16 emoji, `❤️` normalised to `❤` |
+| Files | streaming upload with size limits, authorized download |
+| Avatars | gallery (≤ 20), 512×512 JPEG normalisation |
+| Realtime | WebSocket hub, chat broadcast, typing, call signalling relay |
+| E2EE | device keys, signed prekeys, one-time prekeys (popped on use), sender keys, pending queue + per-device ack |
+| Calls | coturn REST credentials (HMAC-SHA1) |
+| Moderation | app admins, suspension, bootstrap admin |
+| Ops | SQLite + PostgreSQL migrations, TLS (self-signed generation or your certs), Docker, systemd, capability document |
+
+Not implemented yet (tracked in RUST-PLAN.md): HTTP/3 listener, gRPC adapter,
+push notifications (FCM/APNs), and a `libsignal` dependency on the server.
+Model A needs no server-side crypto, so the `crypto` crate only validates key
+**shapes** — actual X3DH / Double Ratchet / sender keys live on clients.
+
+## Requirements
+
+- Rust 1.82+ (edition 2021)
+- A C toolchain for `aws-lc-rs` and bundled SQLite (`build-essential`, `cmake`, `clang`)
+
+## Quick start (local)
+
+```sh
+export SECRET_KEY="$(openssl rand -base64 48)"
+export DATABASE_URL="sqlite://data/messenger.db"
+cargo run -p messenger-server -- serve
+```
+
+The server creates `data/`, applies migrations automatically, and listens on
+`0.0.0.0:30300` (override with `HOST`/`PORT`).
+
+```sh
+curl -s http://127.0.0.1:30300/health
+curl -s -X POST http://127.0.0.1:30300/v1/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"correct horse battery"}'
+```
+
+CLI:
+
+```sh
+messenger serve                 # run the server (migrations included)
+messenger migrate               # apply migrations and exit
+messenger gen-certs --dir data/certs --hosts localhost,192.168.1.10
+```
+
+## Docker
+
+```sh
+cp .env.example .env
+# edit SECRET_KEY and DEFAULT_ADMIN_PASSWORD
+docker compose up -d --build
+curl http://127.0.0.1:30300/health
+```
+
+Data lives in `./data` (`messenger.db`, `uploads/`, `certs/`).
+
+### PostgreSQL
+
+```sh
+# in .env
+DATABASE_URL=postgres://messenger:change-me@postgres:5432/messenger
+PG_PASSWORD=change-me
+```
+
+```sh
+docker compose --profile postgres up -d --build
+```
+
+### TURN
+
+```sh
+# in .env
+TURN_URLS=turn:example.org:3478?transport=udp,turn:example.org:3478?transport=tcp
+TURN_SECRET=shared-secret
+```
+
+```sh
+docker compose --profile turn up -d
+```
+
+The server exposes `/v1/calls/turn-credentials`; if `TURN_SECRET`/`TURN_URLS`
+are empty it answers `503` and the capability document reports `turn.enabled=false`.
+
+## TLS
+
+Two options:
+
+1. **Terminate TLS in a reverse proxy** (recommended). Keep `TLS=false` and put
+   nginx/Caddy in front. Set `TRUSTED_PROXIES` to the proxy CIDRs so
+   `X-Forwarded-For` is honoured.
+2. **Native TLS**: set `TLS=true`. On first start the server generates a
+   self-signed certificate in `CERT_DIR` (SAN: `localhost`, `127.0.0.1`, `::1`,
+   plus `HOST`/`HOSTNAME` when they are DNS names). For production, put your own
+   `cert.pem` and `key.pem` there or run `messenger gen-certs`.
+
+## systemd
+
+```sh
+install -m 0755 target/release/messenger /usr/local/bin/messenger
+install -d /etc/messenger
+install -m 0600 .env.example /etc/messenger/env   # then edit it
+# DATABASE_URL=sqlite:///var/lib/messenger/messenger.db
+# UPLOAD_DIR=/var/lib/messenger/uploads
+# CERT_DIR=/var/lib/messenger/certs
+install -m 0644 deploy/messenger.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now messenger
+```
+
+`StateDirectory=messenger` creates `/var/lib/messenger` for the dynamic user.
+
+## API
+
+See [docs/api.md](docs/api.md) for every endpoint, the WebSocket frame format,
+and the E2EE flow. Quick map:
+
+- `GET /.well-known/messenger` — transports, limits, padding buckets, reactions
+- `POST /v1/auth/{register,login,refresh}` — tokens and device binding
+- `/v1/users/*`, `/v1/chats/*`, `/v1/messages/*`, `/v1/files/*`
+- `/v1/e2ee/*` — prekeys, bundles, sender keys, pending queue
+- `POST /v1/ws/ticket` + `GET /v1/ws?ticket=...` — realtime events
+- `/v1/admin/*` — app admins only
+
+Errors are always:
+
+```json
+{"error":{"code":"not_found","message":"chat not found"}}
+```
+
+## Tests
+
+```sh
+cargo test --workspace          # unit + API tests on SQLite
+scripts/smoke.sh                # real binary: HTTP, uploads, E2EE, WS, TLS
+TEST_DATABASE_URL=postgres://... cargo test -p messenger-store --test postgres
+```
+
+## Security status
+
+This is a backend MVP, not an audited product.
+
+- **E2EE is not implemented in this repository.** The server is an opaque relay;
+  actual encryption must be performed by a client (libsignal). Until then, the
+  server stores whatever bytes it is given.
+- TLS is **off by default**. Run behind a TLS reverse proxy or set `TLS=true`.
+  The server warns when `HOST` is not loopback and TLS is disabled. Docker
+  Compose binds to `127.0.0.1` by default.
+- Passwords use Argon2id; refresh tokens are stored only as SHA-256 hashes.
+- Access tokens are bound to a session and a device; revocation is checked on
+  every request, and revoking/logging out/suspending closes live WebSockets.
+- WebSocket handshakes use one-time tickets (`POST /v1/ws/ticket`), so access
+  tokens do not appear in URLs or proxy logs. The `Authorization` header is
+  still accepted for non-browser clients.
+- Message bodies are opaque; the server validates size and envelope shape only.
+- File access requires chat membership; avatars honour the owner's privacy flag.
+  Uploads have a per-user rate limit and storage quota, and `messenger gc`
+  removes files that are no longer referenced.
+- Prekeys are rate-limited per requester/target (default 30/hour) to bound
+  one-time-prekey exhaustion. Device key endpoints require a shared chat,
+  and sender keys are bound to the requesting session's device.
+- Refresh tokens are rotated; replaying a rotated-away token revokes the whole
+  session (reuse detection).
+- The bootstrap admin is only created when the account is absent; an existing
+  account is never silently promoted unless `BOOTSTRAP_FORCE_PROMOTE=true` is
+  set explicitly. Deleting a user keeps their login reserved.
+- New group members see only messages created after they joined; reactions,
+  pins, replies, ack, edit and delete on older messages return `404`.
+- Blocking prevents both direct chats and adding a user to a group.
+- WebSocket connections are bounded (per user and globally), use a bounded
+  send queue (slow clients are disconnected), and enforce an idle timeout and
+  an inbound frame rate limit.
+- On Unix, the SQLite database, uploads and TLS private key are created with
+  restrictive permissions (0600/0700).
+
+Known limitations (not yet fixed):
+
+- The server sees routing metadata: sender, chat, timestamps, sizes, IP.
+- User IDs are sequential, so resources are enumerable by an authenticated user.
+- Rate limits are in-memory and per-instance.
+- Identity-key changes are not pinned; clients must verify safety numbers.
+- No third-party audit or fuzzing yet. CI runs `cargo test`, `cargo clippy`
+  and `rustsec/audit-check` (`cargo-audit`); push, sealed sender and password
+  change/2FA are still out of scope.
+
+Do not describe this deployment as "Signal-level" until a client implements
+libsignal and the stack has been audited.
+
+## License
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

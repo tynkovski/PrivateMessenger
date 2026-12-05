@@ -1,0 +1,26 @@
+[package]
+name = "messenger-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "messenger"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
+clap = { workspace = true }
+dotenvy = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+ipnet = { workspace = true }
+http = { workspace = true }
+messenger-domain = { workspace = true }
+messenger-store = { workspace = true }
+messenger-features = { workspace = true }
