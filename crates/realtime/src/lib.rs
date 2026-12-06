@@ -25,6 +25,14 @@ struct Connection {
     tx: mpsc::Sender<Outgoing>,
 }
 
+/// Outcome of a successful [`Hub::register`] call.
+#[derive(Debug, Clone, Copy)]
+pub struct Registration {
+    pub id: u64,
+    /// `true` when this connection made the user online (their first one).
+    pub first_connection: bool,
+}
+
 #[derive(Clone)]
 pub struct Hub {
     inner: Arc<DashMap<i64, Vec<Connection>>>,
@@ -52,17 +60,19 @@ impl Hub {
         }
     }
 
-    /// Registers a connection and returns its id.
+    /// Registers a connection.
     ///
     /// Returns `None` when the per-user or global connection limit is reached;
-    /// the caller must then close the socket.
+    /// the caller must then close the socket. `first_connection` reports the
+    /// online transition atomically, so concurrent connections cannot both
+    /// claim to be the first one.
     pub fn register(
         &self,
         user_id: i64,
         session_id: i64,
         device_pk: i64,
         tx: mpsc::Sender<Outgoing>,
-    ) -> Option<u64> {
+    ) -> Option<Registration> {
         if self.connection_count() >= self.max_total {
             return None;
         }
@@ -70,6 +80,7 @@ impl Hub {
         if connections.len() >= self.max_per_user {
             return None;
         }
+        let first_connection = connections.is_empty();
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let connection_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         connections.push(Connection {
@@ -78,19 +89,29 @@ impl Hub {
             device_pk,
             tx,
         });
-        Some(connection_id)
+        Some(Registration {
+            id: connection_id,
+            first_connection,
+        })
     }
 
-    pub fn unregister(&self, user_id: i64, connection_id: u64) {
-        let empty = match self.inner.get_mut(&user_id) {
-            Some(mut connections) => {
-                connections.retain(|connection| connection.id != connection_id);
-                connections.is_empty()
+    /// Removes a connection; returns `true` when the user has no connections
+    /// left (the offline transition).
+    pub fn unregister(&self, user_id: i64, connection_id: u64) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.inner.entry(user_id) {
+            Entry::Occupied(mut entry) => {
+                entry
+                    .get_mut()
+                    .retain(|connection| connection.id != connection_id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
             }
-            None => false,
-        };
-        if empty {
-            self.inner.remove(&user_id);
+            Entry::Vacant(_) => false,
         }
     }
 
@@ -160,109 +181,136 @@ impl Hub {
 
     /// Closes and drops every connection belonging to a specific device
     /// (used when the device is removed).
-    pub fn close_device(&self, user_id: i64, device_pk: i64, code: u16, reason: &str) {
-        let empty = match self.inner.get_mut(&user_id) {
-            Some(mut connections) => {
-                let mut closing = Vec::new();
-                connections.retain(|connection| {
-                    if connection.device_pk == device_pk {
-                        closing.push(connection.tx.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
+    ///
+    /// Returns `true` when this removed the user's last connection, i.e. they
+    /// went offline.
+    pub fn close_device(&self, user_id: i64, device_pk: i64, code: u16, reason: &str) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.inner.entry(user_id) {
+            Entry::Occupied(mut entry) => {
+                let closing: Vec<_> = entry
+                    .get()
+                    .iter()
+                    .filter(|connection| connection.device_pk == device_pk)
+                    .map(|connection| connection.tx.clone())
+                    .collect();
+                entry
+                    .get_mut()
+                    .retain(|connection| connection.device_pk != device_pk);
                 for tx in closing {
                     let _ = tx.try_send(Outgoing::Close {
                         code,
                         reason: reason.to_string(),
                     });
                 }
-                connections.is_empty()
+                if entry.get().is_empty() {
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
             }
-            None => false,
-        };
-        if empty {
-            self.inner.remove(&user_id);
+            Entry::Vacant(_) => false,
         }
     }
 
     /// Closes and drops every connection belonging to a session.
-    pub fn close_session(&self, session_id: i64, code: u16, reason: &str) {
+    ///
+    /// Returns the users who lost their last connection and are now offline.
+    pub fn close_session(&self, session_id: i64, code: u16, reason: &str) -> Vec<i64> {
+        use dashmap::mapref::entry::Entry;
+        let mut offline = Vec::new();
         let users: Vec<i64> = self.inner.iter().map(|entry| *entry.key()).collect();
         for user_id in users {
-            let empty = match self.inner.get_mut(&user_id) {
-                Some(mut connections) => {
-                    let mut closing = Vec::new();
-                    connections.retain(|connection| {
-                        if connection.session_id == session_id {
-                            closing.push(connection.tx.clone());
-                            false
-                        } else {
-                            true
+            let went_offline = match self.inner.entry(user_id) {
+                Entry::Occupied(mut entry) => {
+                    let closing: Vec<_> = entry
+                        .get()
+                        .iter()
+                        .filter(|connection| connection.session_id == session_id)
+                        .map(|connection| connection.tx.clone())
+                        .collect();
+                    if closing.is_empty() {
+                        false
+                    } else {
+                        entry
+                            .get_mut()
+                            .retain(|connection| connection.session_id != session_id);
+                        for tx in closing {
+                            let _ = tx.try_send(Outgoing::Close {
+                                code,
+                                reason: reason.to_string(),
+                            });
                         }
-                    });
-                    for tx in closing {
-                        let _ = tx.try_send(Outgoing::Close {
-                            code,
-                            reason: reason.to_string(),
-                        });
+                        if entry.get().is_empty() {
+                            entry.remove();
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    connections.is_empty()
                 }
-                None => false,
+                Entry::Vacant(_) => false,
             };
-            if empty {
-                self.inner.remove(&user_id);
+            if went_offline {
+                offline.push(user_id);
             }
         }
+        offline
     }
 
     /// Closes every connection of a user (logout-all, suspension, deletion).
-    pub fn close_user(&self, user_id: i64, code: u16, reason: &str) {
-        let empty = match self.inner.get_mut(&user_id) {
-            Some(mut connections) => {
-                for connection in connections.iter() {
+    ///
+    /// Returns `true` when the user had connections and is now offline.
+    pub fn close_user(&self, user_id: i64, code: u16, reason: &str) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.inner.entry(user_id) {
+            Entry::Occupied(mut entry) => {
+                let had_connections = !entry.get().is_empty();
+                for connection in entry.get().iter() {
                     let _ = connection.tx.try_send(Outgoing::Close {
                         code,
                         reason: reason.to_string(),
                     });
                 }
-                connections.clear();
-                true
+                entry.get_mut().clear();
+                entry.remove();
+                had_connections
             }
-            None => false,
-        };
-        if empty {
-            self.inner.remove(&user_id);
+            Entry::Vacant(_) => false,
         }
     }
 
     /// Closes every connection of a user except the given session.
-    pub fn close_user_except_session(&self, user_id: i64, except_session: i64) {
-        let empty = match self.inner.get_mut(&user_id) {
-            Some(mut connections) => {
-                let mut closing = Vec::new();
-                connections.retain(|connection| {
-                    if connection.session_id == except_session {
-                        true
-                    } else {
-                        closing.push(connection.tx.clone());
-                        false
-                    }
-                });
+    ///
+    /// Returns `true` when the user is now offline.
+    pub fn close_user_except_session(&self, user_id: i64, except_session: i64) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.inner.entry(user_id) {
+            Entry::Occupied(mut entry) => {
+                let closing: Vec<_> = entry
+                    .get()
+                    .iter()
+                    .filter(|connection| connection.session_id != except_session)
+                    .map(|connection| connection.tx.clone())
+                    .collect();
+                entry
+                    .get_mut()
+                    .retain(|connection| connection.session_id == except_session);
                 for tx in closing {
                     let _ = tx.try_send(Outgoing::Close {
                         code: 1000,
                         reason: "session revoked".to_string(),
                     });
                 }
-                connections.is_empty()
+                if entry.get().is_empty() {
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
             }
-            None => false,
-        };
-        if empty {
-            self.inner.remove(&user_id);
+            Entry::Vacant(_) => false,
         }
     }
 
@@ -305,7 +353,8 @@ mod tests {
     fn registers_and_broadcasts_once_per_user() {
         let hub = Hub::new();
         let (tx, mut rx) = channel();
-        hub.register(1, 10, 0, tx).unwrap();
+        let registration = hub.register(1, 10, 0, tx).unwrap();
+        assert!(registration.first_connection);
         let frame = json!({"type": "ping"});
         hub.broadcast(&[1, 1, 2], &frame);
         assert!(hub.is_online(1));
@@ -316,9 +365,28 @@ mod tests {
     fn unregister_removes_offline_user() {
         let hub = Hub::new();
         let (tx, _rx) = channel();
-        let id = hub.register(7, 70, 0, tx).unwrap();
-        hub.unregister(7, id);
+        let registration = hub.register(7, 70, 0, tx).unwrap();
+        assert!(registration.first_connection);
+        assert!(hub.unregister(7, registration.id));
         assert!(!hub.is_online(7));
+        // Removing an unknown connection is a no-op and does not report an
+        // offline transition.
+        assert!(!hub.unregister(7, registration.id));
+    }
+
+    #[test]
+    fn only_the_last_connection_reports_offline() {
+        let hub = Hub::new();
+        let (first_tx, _first_rx) = channel();
+        let (second_tx, _second_rx) = channel();
+        let first = hub.register(5, 50, 0, first_tx).unwrap();
+        assert!(first.first_connection);
+        let second = hub.register(5, 51, 0, second_tx).unwrap();
+        assert!(!second.first_connection);
+        assert!(!hub.unregister(5, first.id));
+        assert!(hub.is_online(5));
+        assert!(hub.unregister(5, second.id));
+        assert!(!hub.is_online(5));
     }
 
     #[test]
@@ -328,10 +396,39 @@ mod tests {
         let (new_tx, mut new_rx) = channel();
         hub.register(1, 10, 100, old_tx).unwrap();
         hub.register(1, 11, 101, new_tx).unwrap();
-        hub.close_session(10, 1000, "revoked");
+        let offline = hub.close_session(10, 1000, "revoked");
         assert!(matches!(old_rx.try_recv(), Ok(Outgoing::Close { .. })));
         assert!(new_rx.try_recv().is_err());
+        assert!(
+            offline.is_empty(),
+            "the second session keeps the user online"
+        );
         assert!(hub.is_online(1));
+    }
+
+    #[test]
+    fn forced_close_helpers_report_offline() {
+        let hub = Hub::new();
+        let (phone_tx, _phone_rx) = channel();
+        let (tablet_tx, _tablet_rx) = channel();
+        hub.register(1, 10, 100, phone_tx).unwrap();
+        hub.register(1, 11, 101, tablet_tx).unwrap();
+        // Removing one device leaves the other connection online.
+        assert!(!hub.close_device(1, 100, 1000, "device removed"));
+        assert!(hub.is_online(1));
+        // Revoking every other session drops the last connection.
+        assert!(hub.close_user_except_session(1, 999));
+        assert!(!hub.is_online(1));
+    }
+
+    #[test]
+    fn close_user_reports_offline_once() {
+        let hub = Hub::new();
+        let (tx, _rx) = channel();
+        hub.register(1, 10, 0, tx).unwrap();
+        assert!(hub.close_user(1, 1000, "account suspended"));
+        assert!(!hub.is_online(1));
+        assert!(!hub.close_user(1, 1000, "again"));
     }
 
     #[test]

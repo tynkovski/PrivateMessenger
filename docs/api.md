@@ -901,6 +901,12 @@ Client frames:
 
 Any `call.*` type is relayed to `to_user_id` with `from_user_id` added.
 
+`presence.updated` is emitted only on transitions — when a user's first
+connection opens (`online: true`) or their last one closes (`online: false`) —
+and is delivered only to users who share a chat or guild with them. It is
+suppressed when the user's `privacy.presence` flag is off, so it never exposes
+more than the HTTP DTOs do.
+
 Server frames:
 
 | Type | Payload |
@@ -918,6 +924,7 @@ Server frames:
 | `chat.role_changed` | `chat_id`, `user_id`, `role` |
 | `chat.ownership_transferred` | `chat_id`, `owner_id` |
 | `sealed.new` | `message` (opaque sealed envelope, no sender) |
+| `presence.updated` | `user_id`, `online` |
 | `typing` | `chat_id`, `user_id` |
 | `subscribed` | `chat_ids` |
 | `pong` | `t` |

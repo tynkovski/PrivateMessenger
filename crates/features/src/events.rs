@@ -321,6 +321,12 @@ pub fn typing(chat_id: i64, user_id: i64) -> Value {
     json!({"type": "typing", "chat_id": chat_id, "user_id": user_id})
 }
 
+/// A user's online status changed. Sent only on transitions (first connection
+/// opened / last connection closed) and only to users sharing a chat or guild.
+pub fn presence_updated(user_id: i64, online: bool) -> Value {
+    json!({"type": "presence.updated", "user_id": user_id, "online": online})
+}
+
 pub fn subscribed(chat_ids: &[i64]) -> Value {
     json!({"type": "subscribed", "chat_ids": chat_ids})
 }

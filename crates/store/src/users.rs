@@ -240,6 +240,34 @@ impl Store {
             .await?)
     }
 
+    /// Distinct users that share at least one chat or guild with `user_id`.
+    ///
+    /// Presence updates are delivered only to this audience, so a user never
+    /// learns the online state of people they have no relationship with.
+    /// Soft-deleted users are excluded because they can never be online.
+    pub async fn related_user_ids(&self, user_id: i64) -> Result<Vec<i64>, StoreError> {
+        let sql = self.sql(
+            "SELECT DISTINCT cm2.user_id \
+             FROM chat_members cm1 \
+             JOIN chat_members cm2 ON cm2.chat_id = cm1.chat_id \
+             JOIN users u ON u.id = cm2.user_id \
+             WHERE cm1.user_id = ? AND cm2.user_id <> ? AND u.deleted_at IS NULL \
+             UNION \
+             SELECT DISTINCT gm2.user_id \
+             FROM guild_members gm1 \
+             JOIN guild_members gm2 ON gm2.guild_id = gm1.guild_id \
+             JOIN users u ON u.id = gm2.user_id \
+             WHERE gm1.user_id = ? AND gm2.user_id <> ? AND u.deleted_at IS NULL",
+        );
+        Ok(sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn block(&self, blocker: i64, blocked: i64) -> Result<(), StoreError> {
         let sql = self.sql(
             "INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?) \

@@ -672,6 +672,8 @@ cargo run -p cli -- --profile alice chat <chat_id>
   - `{"type":"pong","t":1730000000000}`
   - `{"type":"error","code":"...","message":"..."}`
   - `{"type":"typing","chat_id":7,"user_id":2}`
+  - `{"type":"presence.updated","user_id":2,"online":true}` (только при
+    входе/выходе; доставляется общим знакомым и уважает `privacy.presence`)
   - `{"type":"subscribed","chat_ids":[1,2]}`
 
 Остальные `type` (`guild.*`, `voice.*`, `sealed.*`, `reaction.*`, `chat.*`) можно

@@ -12,6 +12,7 @@ pub mod guilds;
 pub mod messages;
 pub mod meta;
 pub mod moderation;
+pub mod presence;
 pub mod ratelimit;
 pub mod reactions;
 pub mod render;

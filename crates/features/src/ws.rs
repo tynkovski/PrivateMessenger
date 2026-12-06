@@ -117,7 +117,7 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let capacity = state.settings.ws_channel_capacity.max(1);
     let (tx, mut rx) = mpsc::channel::<Outgoing>(capacity);
-    let Some(connection_id) = state
+    let Some(registration) = state
         .hub
         .register(auth.user.id, auth.session.id, auth.device_pk, tx)
     else {
@@ -129,6 +129,7 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
             .await;
         return;
     };
+    let connection_id = registration.id;
 
     let writer = tokio::spawn(async move {
         while let Some(outgoing) = rx.recv().await {
@@ -155,6 +156,12 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
         }
     });
 
+    // Announce outside the socket loop so a slow presence query never delays
+    // the first frames. This is a transition, not every connection.
+    if registration.first_connection {
+        crate::presence::announce(&state, auth.user.id, true).await;
+    }
+
     let idle = Duration::from_secs(state.settings.ws_idle_timeout_secs.max(1));
     loop {
         let message = match tokio::time::timeout(idle, stream.next()).await {
@@ -180,11 +187,12 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
         }
     }
 
-    state.hub.unregister(auth.user.id, connection_id);
+    let went_offline = state.hub.unregister(auth.user.id, connection_id);
     writer.abort();
-    // A user who drops offline leaves every guild voice channel.
-    if !state.hub.is_online(auth.user.id) {
+    if went_offline {
+        // A user who drops offline leaves every guild voice channel.
         let _ = crate::guilds::clear_voice_for_user(&state, auth.user.id).await;
+        crate::presence::announce(&state, auth.user.id, false).await;
     }
 }
 

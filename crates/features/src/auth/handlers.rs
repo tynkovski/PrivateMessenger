@@ -231,9 +231,11 @@ async fn refresh(
                     .store
                     .revoke_session(session.user_id, session.id)
                     .await?;
-                state
-                    .hub
-                    .close_session(session.id, 1001, "refresh token reuse detected");
+                let offline =
+                    state
+                        .hub
+                        .close_session(session.id, 1001, "refresh token reuse detected");
+                crate::presence::announce_offline(&state, offline).await;
                 tracing::warn!(
                     session_id = session.id,
                     user_id = session.user_id,
@@ -279,9 +281,10 @@ async fn refresh(
             .store
             .revoke_session(session.user_id, session.id)
             .await?;
-        state
+        let offline = state
             .hub
             .close_session(session.id, 1001, "refresh token reuse detected");
+        crate::presence::announce_offline(&state, offline).await;
         tracing::warn!(
             session_id = session.id,
             user_id = session.user_id,
@@ -306,7 +309,8 @@ async fn logout(State(state): State<AppState>, auth: Auth) -> Result<StatusCode>
         .store
         .revoke_session(auth.user.id, auth.session.id)
         .await?;
-    state.hub.close_session(auth.session.id, 1000, "logged out");
+    let offline = state.hub.close_session(auth.session.id, 1000, "logged out");
+    crate::presence::announce_offline(&state, offline).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -333,7 +337,8 @@ async fn revoke_session(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     state.store.revoke_session(auth.user.id, id).await?;
-    state.hub.close_session(id, 1000, "session revoked");
+    let offline = state.hub.close_session(id, 1000, "session revoked");
+    crate::presence::announce_offline(&state, offline).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -353,11 +358,14 @@ async fn revoke_all(
         .revoke_all_sessions(auth.user.id, except)
         .await?;
     if keep_current {
-        state
+        if state
             .hub
-            .close_user_except_session(auth.user.id, auth.session.id);
-    } else {
-        state.hub.close_user(auth.user.id, 1000, "sessions revoked");
+            .close_user_except_session(auth.user.id, auth.session.id)
+        {
+            crate::presence::announce(&state, auth.user.id, false).await;
+        }
+    } else if state.hub.close_user(auth.user.id, 1000, "sessions revoked") {
+        crate::presence::announce(&state, auth.user.id, false).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

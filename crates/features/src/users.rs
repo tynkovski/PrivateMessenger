@@ -99,9 +99,12 @@ pub async fn delete_device(
     if !state.store.delete_device(auth.user.id, device_pk).await? {
         return Err(AppError::NotFound("device not found".to_string()));
     }
-    state
+    if state
         .hub
-        .close_device(auth.user.id, device_pk, 1000, "device removed");
+        .close_device(auth.user.id, device_pk, 1000, "device removed")
+    {
+        crate::presence::announce(&state, auth.user.id, false).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -174,7 +177,9 @@ pub async fn delete_me(State(state): State<AppState>, auth: Auth) -> Result<Stat
     }
     state.store.soft_delete_user(auth.user.id).await?;
     state.store.revoke_all_sessions(auth.user.id, None).await?;
-    state.hub.close_user(auth.user.id, 1000, "account deleted");
+    if state.hub.close_user(auth.user.id, 1000, "account deleted") {
+        crate::presence::announce(&state, auth.user.id, false).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

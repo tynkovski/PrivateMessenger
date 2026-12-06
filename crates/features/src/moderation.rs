@@ -71,7 +71,9 @@ pub async fn suspend(
     let until = request.until.unwrap_or(i64::MAX);
     state.store.set_suspended(id, Some(until)).await?;
     state.store.revoke_all_sessions(id, None).await?;
-    state.hub.close_user(id, 1008, "account suspended");
+    if state.hub.close_user(id, 1008, "account suspended") {
+        crate::presence::announce(&state, id, false).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -119,6 +121,8 @@ pub async fn delete_user(
     }
     state.store.soft_delete_user(id).await?;
     state.store.revoke_all_sessions(id, None).await?;
-    state.hub.close_user(id, 1008, "account deleted");
+    if state.hub.close_user(id, 1008, "account deleted") {
+        crate::presence::announce(&state, id, false).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
