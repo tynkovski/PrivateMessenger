@@ -190,16 +190,26 @@ This is a backend MVP, not an audited product.
   an inbound frame rate limit.
 - On Unix, the SQLite database, uploads and TLS private key are created with
   restrictive permissions (0600/0700).
+- Sealed sender (Signal-style anonymous delivery) is implemented server-side:
+  opaque envelopes are queued per recipient device with no sender or chat
+  metadata, authorised by a hashed unidentified access key, and validated by
+  recipients through an Ed25519 sender-certificate chain. See
+  [docs/api.md](docs/api.md#sealed-sender).
 
 Known limitations (not yet fixed):
 
-- The server sees routing metadata: sender, chat, timestamps, sizes, IP.
+- On the **authenticated chat API** the server sees routing metadata: sender,
+  chat, timestamps, sizes, IP. The **sealed-sender** path hides sender and chat
+  from the relay, but the destination, timing, sizes and IP are still visible.
 - User IDs are sequential, so resources are enumerable by an authenticated user.
-- Rate limits are in-memory and per-instance.
+- Rate limits are in-memory and per-instance; sealed delivery is rate-limited by
+  client IP (the sender identity is not available).
 - Identity-key changes are not pinned; clients must verify safety numbers.
+- Sealed delivery is not subscribed to server-side block lists or membership:
+  recipients must validate the sender certificate and filter client-side.
 - No third-party audit or fuzzing yet. CI runs `cargo test`, `cargo clippy`
-  and `rustsec/audit-check` (`cargo-audit`); push, sealed sender and password
-  change/2FA are still out of scope.
+  and `rustsec/audit-check` (`cargo-audit`); push and password change/2FA are
+  still out of scope.
 
 Do not describe this deployment as "Signal-level" until a client implements
 libsignal and the stack has been audited.

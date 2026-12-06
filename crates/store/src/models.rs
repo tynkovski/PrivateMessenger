@@ -197,6 +197,23 @@ impl MessageRow {
     }
 }
 
+/// A sealed-sender envelope queued for one recipient device.
+///
+/// There is intentionally no `sender_id` (or even `chat_id`) column: the server
+/// must not learn who sent a sealed message or which conversation it belongs
+/// to. Chat association lives inside the opaque `ciphertext`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SealedMessageRow {
+    pub id: i64,
+    pub recipient_user_id: i64,
+    pub recipient_device_pk: i64,
+    pub client_id: String,
+    pub content_type: String,
+    pub ciphertext: String,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MessageAttachmentRow {
     pub message_id: i64,

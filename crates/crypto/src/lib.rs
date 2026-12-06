@@ -8,6 +8,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
+mod sealed;
+
+pub use sealed::{
+    SEALED_SENDER_CERT_VERSION, SealedSenderKeys, SenderCertificate, hash_access_key,
+    verify_access_key, verify_sender_certificate,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     #[error("invalid base64: {0}")]
@@ -18,6 +25,10 @@ pub enum CryptoError {
     TooLarge(usize, usize),
     #[error("value is empty")]
     Empty,
+    #[error("key rejected: {0}")]
+    KeyRejected(String),
+    #[error("invalid certificate: {0}")]
+    BadCertificate(String),
 }
 
 /// Decodes base64 accepting both the standard and URL-safe alphabets, with or

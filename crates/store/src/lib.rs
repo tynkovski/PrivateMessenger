@@ -9,11 +9,13 @@ mod e2ee;
 mod files;
 mod messages;
 mod models;
+mod sealed;
 mod sessions;
 mod users;
 
 pub use messages::{InsertOutcome, NewMessageRecord};
 pub use models::*;
+pub use sealed::SealedInsert;
 
 use sqlx::AnyPool;
 use sqlx::any::AnyPoolOptions;

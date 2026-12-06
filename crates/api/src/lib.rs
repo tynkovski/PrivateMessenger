@@ -11,6 +11,7 @@ mod common;
 mod e2ee;
 mod files;
 mod messages;
+mod sealed;
 mod users;
 
 pub use admin::*;
@@ -21,4 +22,5 @@ pub use common::*;
 pub use e2ee::*;
 pub use files::*;
 pub use messages::*;
+pub use sealed::*;
 pub use users::*;

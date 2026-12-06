@@ -49,6 +49,10 @@ pub struct Settings {
     pub rate_ws_frames_per_min: u32,
     pub rate_chat_create_per_hour: u32,
     pub rate_avatar_per_hour: u32,
+    pub rate_sealed_per_min: u32,
+    pub sealed_sender_enabled: bool,
+    pub sealed_sender_cert_ttl_secs: i64,
+    pub sealed_server_cert_ttl_secs: i64,
     pub ws_ticket_ttl: i64,
 }
 
@@ -98,6 +102,10 @@ impl Default for Settings {
             rate_ws_frames_per_min: 240,
             rate_chat_create_per_hour: 30,
             rate_avatar_per_hour: 10,
+            rate_sealed_per_min: 120,
+            sealed_sender_enabled: true,
+            sealed_sender_cert_ttl_secs: 86_400,
+            sealed_server_cert_ttl_secs: 31_536_000,
             ws_ticket_ttl: 60,
         }
     }
@@ -199,6 +207,18 @@ impl Settings {
         )?;
         settings.rate_avatar_per_hour =
             parse_number("RATE_LIMIT_AVATAR_PER_HOUR", settings.rate_avatar_per_hour)?;
+        settings.rate_sealed_per_min =
+            parse_number("RATE_LIMIT_SEALED_PER_MIN", settings.rate_sealed_per_min)?;
+        settings.sealed_sender_enabled =
+            parse_bool("SEALED_SENDER_ENABLED", settings.sealed_sender_enabled)?;
+        settings.sealed_sender_cert_ttl_secs = parse_number(
+            "SEALED_SENDER_CERT_TTL_SECONDS",
+            settings.sealed_sender_cert_ttl_secs,
+        )?;
+        settings.sealed_server_cert_ttl_secs = parse_number(
+            "SEALED_SERVER_CERT_TTL_SECONDS",
+            settings.sealed_server_cert_ttl_secs,
+        )?;
         settings.ws_ticket_ttl = parse_number("WS_TICKET_TTL_SECONDS", settings.ws_ticket_ttl)?;
         Ok(settings)
     }

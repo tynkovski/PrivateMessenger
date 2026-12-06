@@ -15,6 +15,19 @@ pub const MAX_SENDER_KEY_DISTRIBUTIONS: usize = 1_000;
 /// Upper bound for one opaque sender-key blob.
 pub const MAX_SENDER_KEY_BLOB_BYTES: usize = 64 * 1024;
 
+/// Upper bound for a single sealed-sender envelope (opaque ciphertext).
+pub const MAX_SEALED_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Envelopes accepted in a single anonymous sealed-sender submission.
+pub const MAX_SEALED_ENVELOPES_PER_SEND: usize = 64;
+
+/// Unidentified access keys are exactly 32 bytes (derived from a profile key).
+pub const ACCESS_KEY_LEN: usize = 32;
+
+/// Default and maximum number of sealed messages returned by `/pending`.
+pub const DEFAULT_SEALED_PENDING_LIMIT: i64 = 100;
+pub const MAX_SEALED_PENDING_LIMIT: i64 = 500;
+
 /// Pinned messages returned per chat.
 pub const MAX_PINNED_MESSAGES: i64 = 100;
 

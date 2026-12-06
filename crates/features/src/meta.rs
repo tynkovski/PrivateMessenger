@@ -81,5 +81,12 @@ pub async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         "reactions": ALLOWED_REACTIONS,
         "turn": { "enabled": turn_enabled },
         "e2ee": { "opaque_server": true, "client_crypto_required": true },
+        "sealed_sender": {
+            "enabled": state.settings.sealed_sender_enabled,
+            "sender_certificate_ttl_seconds": state.settings.sealed_sender_cert_ttl_secs,
+            "server_certificate_ttl_seconds": state.settings.sealed_server_cert_ttl_secs,
+            "root_key_url": "/v1/sealed/root-key",
+            "sender_certificate_url": "/v1/sealed/sender-certificate",
+        },
     }))
 }

@@ -25,6 +25,7 @@ pub fn build(state: AppState) -> Router {
         .merge(crate::reactions::routes())
         .merge(crate::files::routes())
         .merge(crate::e2ee::routes())
+        .merge(crate::sealed::routes())
         .merge(crate::calls::routes())
         .merge(crate::moderation::routes())
         .layer(TimeoutLayer::with_status_code(

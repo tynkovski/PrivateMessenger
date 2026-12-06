@@ -15,6 +15,7 @@ pub mod ratelimit;
 pub mod reactions;
 pub mod render;
 pub mod router;
+pub mod sealed;
 pub mod settings;
 pub mod state;
 pub mod users;

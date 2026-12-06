@@ -5,6 +5,7 @@ use crate::error::{AppError, Result};
 use crate::ratelimit::RateLimiter;
 use crate::settings::Settings;
 use dashmap::DashMap;
+use messenger_crypto::SealedSenderKeys;
 use messenger_realtime::Hub;
 use messenger_store::Store;
 use std::sync::Arc;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub limiter: RateLimiter,
     pub ws_tickets: Arc<DashMap<String, WsTicket>>,
+    /// Root/signer keys used to mint sealed-sender certificates.
+    pub sealed: Arc<SealedSenderKeys>,
 }
 
 impl AppState {
@@ -32,12 +35,17 @@ impl AppState {
             settings.ws_max_connections_per_user,
             settings.ws_max_connections_total,
         );
+        let sealed = Arc::new(
+            SealedSenderKeys::derive(&settings.secret_key)
+                .expect("deriving sealed-sender keys from a 32-byte seed cannot fail"),
+        );
         Self {
             store: Arc::new(store),
             hub,
             settings: Arc::new(settings),
             limiter: RateLimiter::new(),
             ws_tickets: Arc::new(DashMap::new()),
+            sealed,
         }
     }
 

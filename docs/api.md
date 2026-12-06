@@ -428,6 +428,112 @@ GET /v1/e2ee/chats/{chat_id}/sender-keys?device_id=phone
 Client-side, ratchet sessions are keyed by `chat_id + peer_device`, so deleting
 one chat does not break the others.
 
+## Sealed sender
+
+Signal-style anonymous delivery. The relay learns **neither the sender nor the
+conversation** for sealed messages: it only knows the recipient user/device and
+sizes/timestamps. This is separate from the authenticated chat API above; a
+client may use either path.
+
+### Model
+
+- A user derives a 32-byte **unidentified access key** from a shared profile key
+  and publishes only its `SHA-256` digest with `PUT /v1/sealed/access-key`.
+- Anyone who holds the access key (it is shared out-of-band by clients, as in
+  Signal) may submit opaque envelopes, with no bearer token.
+- The server never stores a `sender_id` or `chat_id` for sealed messages. Chat
+  association lives *inside* the encrypted envelope.
+- The recipient validates the sender via a server-signed **sender certificate**
+  that was sealed inside the envelope, then processes the inner Signal message.
+
+### Certificate chain
+
+Clients pin `root_public_key` (`GET /v1/sealed/root-key`) and verify:
+
+```text
+root key ──signs──> ServerCertificate { validity, signer_public_key }
+                        └──signs──> SenderCertificate {
+                                       sender_user_id, device_id,
+                                       identity_key, expires_at }
+```
+
+Binary layout (big-endian, `[n]` = raw bytes):
+
+```text
+ServerCertificate = 0x01 | 0x02 | not_before:i64 | not_after:i64 |
+                    signer_public_key:[32] | sig_root:[64]
+
+SenderCertificate = 0x01 | 0x01 | server_cert_len:u32 | server_cert |
+                    sender_user_id:i64 | device_id_len:u16 | device_id |
+                    identity_key_len:u16 | identity_key | expires_at:i64 |
+                    sig_signer:[64]
+```
+
+Signatures are Ed25519 over every preceding byte. The keys are derived from the
+deployment `SECRET_KEY`; rotating it invalidates the chain (clients re-pin).
+
+### GET /v1/sealed/root-key
+
+Public pin:
+
+```json
+{"root_public_key":"base64"}
+```
+
+### PUT /v1/sealed/access-key · DELETE
+
+Authenticated. Publishes the digest (the key itself is not stored) or disables
+inbound sealed delivery. Body is `{"access_key":"base64(32 bytes)"}`; returns
+`204`.
+
+### GET /v1/sealed/sender-certificate
+
+Authenticated. Requires published E2EE keys. Returns a short-lived certificate
+bound to the caller's user id, session device and identity key:
+
+```json
+{"certificate":"base64","root_public_key":"base64","expires_at":1730003600000}
+```
+
+### POST /v1/sealed/messages
+
+Anonymous (no `Authorization`). Authorised solely by the recipient's access key:
+
+```json
+{
+  "recipient_user_id": 2,
+  "access_key": "base64(32 bytes)",
+  "envelopes": [
+    {"device_id":"phone","client_id":"c1",
+     "content_type":"sealed.signal.v1","ciphertext":"base64"}
+  ]
+}
+```
+
+Each envelope is sealed by the sender to one recipient device's identity key.
+`client_id` makes submission idempotent per device. Returns `202 Accepted`.
+Live devices receive a `sealed.new` WebSocket frame:
+`{"type":"sealed.new","message":{...}}`. Rate-limited per client IP.
+
+### GET /v1/sealed/messages/pending?limit=100
+
+Authenticated. Undelivered envelopes for the caller's **device**, ascending:
+
+```json
+{"messages":[{"id":1,"device_id":"phone","client_id":"c1",
+  "content_type":"sealed.signal.v1","ciphertext":"base64",
+  "created_at":1730003600000}],"has_more":false}
+```
+
+### POST /v1/sealed/messages/{id}/ack
+
+Authenticated. Removes the envelope from the queue (`204`); idempotent.
+
+> Limitations: membership/block enforcement cannot run on the sealed path (the
+> server does not see the sender), so recipients must validate the sender
+> certificate and drop unwanted messages client-side. Attachments are not
+> sealed; keep them out of sealed envelopes.
+
 ## Calls
 
 `GET /v1/calls/turn-credentials`:
@@ -511,6 +617,7 @@ Server frames:
 | `chat.member_removed` | `chat_id`, `user_id` |
 | `chat.role_changed` | `chat_id`, `user_id`, `role` |
 | `chat.ownership_transferred` | `chat_id`, `owner_id` |
+| `sealed.new` | `message` (opaque sealed envelope, no sender) |
 | `typing` | `chat_id`, `user_id` |
 | `subscribed` | `chat_ids` |
 | `pong` | `t` |
@@ -536,6 +643,10 @@ On graceful shutdown the server closes connections with code `1001`.
 | `WS_CHANNEL_CAPACITY` | 256 |
 | `WS_IDLE_TIMEOUT_SECONDS` | 120 |
 | `HTTP_TIMEOUT_SECONDS` | 30 |
+| `SEALED_SENDER_ENABLED` | true |
+| `SEALED_SENDER_CERT_TTL_SECONDS` | 86 400 (1 day) |
+| `SEALED_SERVER_CERT_TTL_SECONDS` | 31 536 000 (365 days) |
+| `RATE_LIMIT_SEALED_PER_MIN` | 120 |
 
 Rate limits: per-IP global (`RATE_LIMIT_IP_PER_MIN`), per-IP auth
 (`RATE_LIMIT_AUTH_PER_5MIN`), per-user writes (`RATE_LIMIT_WRITE_PER_MIN`),
@@ -544,7 +655,10 @@ per-user uploads (`RATE_LIMIT_UPLOAD_PER_HOUR`), E2EE lookups
 (`RATE_LIMIT_WS_FRAMES_PER_MIN`), prekey bundles per requester/target
 (`RATE_LIMIT_BUNDLE_PER_HOUR`), chat creation
 (`RATE_LIMIT_CHAT_CREATE_PER_HOUR`), avatar uploads
-(`RATE_LIMIT_AVATAR_PER_HOUR`). WebSocket tickets live
+(`RATE_LIMIT_AVATAR_PER_HOUR`), and anonymous sealed sends per client IP
+(`RATE_LIMIT_SEALED_PER_MIN`). WebSocket tickets live
 `WS_TICKET_TTL_SECONDS` seconds.
 
 `SECRET_KEY` must be at least 32 bytes; the server refuses to start otherwise.
+It also seeds the sealed-sender Ed25519 root/signer keys, so treat rotating it
+as rotating the certificate chain.

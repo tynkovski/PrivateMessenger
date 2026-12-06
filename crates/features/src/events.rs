@@ -5,7 +5,7 @@
 
 use crate::error::Result;
 use crate::state::AppState;
-use messenger_api::{MemberDto, MessageDto, ReactionDto};
+use messenger_api::{MemberDto, MessageDto, ReactionDto, SealedMessageDto};
 use serde_json::{Value, json};
 
 /// Sends a frame to every member of a chat.
@@ -60,6 +60,14 @@ pub fn reaction_updated(chat_id: i64, message_id: i64, reactions: &[ReactionDto]
         "message_id": message_id,
         "reactions": reactions,
     })
+}
+
+// ---------- sealed sender ----------
+
+/// Delivers an opaque sealed envelope to the recipient's devices. The frame
+/// carries no sender identity: only the recipient can unseal it.
+pub fn sealed_new(message: &SealedMessageDto) -> Value {
+    json!({"type": "sealed.new", "message": message})
 }
 
 // ---------- chats ----------
