@@ -1,0 +1,25 @@
+# Reverse proxy example for PrivateMessenger (Caddy).
+#
+# Backend .env:
+#   HOST=127.0.0.1
+#   PORT=30300
+#   TLS=false
+#   TRUSTED_PROXIES=127.0.0.1/32
+#
+# Caddy obtains and renews TLS certificates automatically and proxies
+# WebSocket upgrades without extra configuration.
+
+messenger.example.com {
+    encode zstd gzip
+
+    # If you raise MAX_UPLOAD_BYTES above the default 48 MiB, cap bodies to
+    # MAX_REQUEST_BYTES here as well:
+    # request_body {
+    #     max_size 64MB
+    # }
+
+    reverse_proxy 127.0.0.1:30300 {
+        # Caddy sets X-Forwarded-For/X-Forwarded-Proto automatically.
+        header_up X-Real-IP {remote_host}
+    }
+}
