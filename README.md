@@ -55,7 +55,9 @@ cargo run -p messenger-server -- serve
 ```
 
 The server creates `data/`, applies migrations automatically, and listens on
-`0.0.0.0:30300` (override with `HOST`/`PORT`).
+`0.0.0.0:30300` (override with `HOST`/`PORT`). The schema is a single
+`migrations/<dialect>/0001_init.sql`; if an older development database exists,
+delete it (or drop `_sqlx_migrations`) so the current schema is applied cleanly.
 
 ```sh
 curl -s http://127.0.0.1:30300/health

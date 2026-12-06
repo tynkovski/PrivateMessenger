@@ -80,8 +80,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(messages.len());
         let mut touched = false;
         for message in messages {
-            // Messages no longer store any shared ciphertext; every copy lives in
-            // a per-device envelope inserted below.
+            // Each recipient device gets its own ciphertext envelope below.
             let inserted = sqlx::query_scalar::<sqlx::Any, i64>(&insert_sql)
                 .bind(chat_id)
                 .bind(sender_id)
@@ -332,8 +331,7 @@ impl Store {
             .await?)
     }
 
-    /// Replaces the message body. Editing a message replaces the whole envelope
-    /// set; the shared `ciphertext` column stays empty.
+    /// Replaces the message body and its whole per-device envelope set.
     pub async fn update_message(
         &self,
         id: i64,

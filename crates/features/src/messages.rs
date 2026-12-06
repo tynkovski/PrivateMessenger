@@ -96,8 +96,6 @@ fn validate_ciphertext(state: &AppState, ciphertext: &str) -> Result<()> {
 }
 
 fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
-    // A message is either a single shared ciphertext (legacy/group path) or a
-    // set of per-device envelopes, never both.
     if message.envelopes.is_empty() {
         return Err(AppError::BadRequest(
             "a message must address at least one device via envelopes".to_string(),
@@ -126,7 +124,6 @@ fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
 }
 
 /// Validates and resolves per-device ciphertext envelopes.
-///
 async fn resolve_envelopes(
     state: &AppState,
     chat_id: i64,

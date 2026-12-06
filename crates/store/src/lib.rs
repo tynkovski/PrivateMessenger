@@ -341,7 +341,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "id"));
         assert!(
             !names.iter().any(|name| name == "ciphertext"),
-            "messages.ciphertext must be dropped by migration 0005; columns: {names:?}"
+            "messages must not have a ciphertext column; columns: {names:?}"
         );
     }
 }

@@ -21,8 +21,8 @@ pub async fn render_messages(
     }
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
 
-    // Per-device ciphertexts live in `message_envelopes`; the message row no
-    // longer carries any ciphertext of its own.
+    // Per-device ciphertexts live in `message_envelopes`; the message row
+    // carries no ciphertext of its own.
     let envelopes = state.store.envelope_ciphertexts(device_pk, &ids).await?;
 
     let attachments = state.store.attachments_for_messages(&ids).await?;

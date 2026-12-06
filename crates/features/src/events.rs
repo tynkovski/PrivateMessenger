@@ -38,7 +38,7 @@ pub fn broadcast_user_device(state: &AppState, user_id: i64, device_pk: i64, fra
 
 // ---------- messages ----------
 
-/// A single new message (kept for backwards compatibility with the old shape).
+/// A single new message frame.
 pub fn message_new_single(message: &MessageDto) -> Value {
     json!({"type": "message.new", "message": message})
 }
