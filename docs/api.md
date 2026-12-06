@@ -130,6 +130,21 @@ access token.
 
 Returns `MeDto` (see register response).
 
+### GET /v1/me/devices
+
+Lists all of the caller's own devices (including ones that have not published
+E2EE keys yet), flagging the current one:
+
+```json
+[{"device_id":"phone","name":"Pixel","created_at":1730000000000,
+  "last_seen":1730003600000,"current":true,"has_keys":true}]
+```
+
+`has_keys` is `true` once the device has published E2EE keys and can receive
+envelopes. Use this roster to fan out self-envelopes to your own other devices
+when sending from one device (multi-device sync). To address other users, use
+`GET /v1/e2ee/devices/{user_id}`.
+
 ### PATCH /v1/users/me
 
 ```json

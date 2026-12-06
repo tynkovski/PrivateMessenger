@@ -35,6 +35,19 @@ pub struct MeDto {
     pub device_id: String,
 }
 
+/// One of the caller's own devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyDeviceDto {
+    pub device_id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen: i64,
+    /// True for the device backing the current session.
+    pub current: bool,
+    /// True once the device has published E2EE keys and can receive envelopes.
+    pub has_keys: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockedUserDto {
     pub user_id: i64,

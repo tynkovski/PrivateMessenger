@@ -71,6 +71,18 @@ pub struct DeviceRow {
     pub last_seen: i64,
 }
 
+/// One of the caller's own devices. `has_keys` is true once the device has
+/// published E2EE keys and can therefore receive per-device envelopes.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MyDeviceRow {
+    pub device_pk: i64,
+    pub device_id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen: i64,
+    pub has_keys: i64,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SessionAuthRow {
     pub id: i64,

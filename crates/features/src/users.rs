@@ -8,17 +8,21 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use messenger_api::{BlockedUserDto, MeDto, PrivacyRequest, SearchQuery, UpdateMeRequest, UserDto};
+use messenger_api::{
+    BlockedUserDto, MeDto, MyDeviceDto, PrivacyRequest, SearchQuery, UpdateMeRequest, UserDto,
+};
 use messenger_domain::{
     DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, clamp_limit, now_ms, validate_bio,
     validate_display_name, validate_search_query,
 };
 use messenger_store::UserRow;
+use std::time::Duration;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/users/me", get(me).patch(update_me).delete(delete_me))
         .route("/v1/users/me/privacy", put(update_privacy))
+        .route("/v1/me/devices", get(my_devices))
         .route("/v1/users/search", get(search))
         .route("/v1/users/blocks", get(list_blocks))
         .route("/v1/users/{id}", get(get_user))
@@ -39,6 +43,33 @@ async fn reload(state: &AppState, user_id: i64) -> Result<UserRow> {
 
 pub async fn me(auth: Auth) -> Result<Json<MeDto>> {
     Ok(Json(me_dto(&auth.user, &auth.device_external_id, true)))
+}
+
+/// Lists all of the caller's devices (including ones without published keys),
+/// flagging the session's current device. Clients use this to fan out
+/// self-envelopes to their own other devices for multi-device sync.
+pub async fn my_devices(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<Vec<MyDeviceDto>>> {
+    state.check_rate(
+        &format!("devices:{}", auth.user.id),
+        state.settings.rate_e2ee_per_min,
+        Duration::from_secs(60),
+    )?;
+    let rows = state.store.devices_for_user(auth.user.id).await?;
+    let devices = rows
+        .into_iter()
+        .map(|row| MyDeviceDto {
+            device_id: row.device_id,
+            name: row.name,
+            created_at: row.created_at,
+            last_seen: row.last_seen,
+            current: row.device_pk == auth.device_pk,
+            has_keys: row.has_keys != 0,
+        })
+        .collect();
+    Ok(Json(devices))
 }
 
 pub async fn update_me(

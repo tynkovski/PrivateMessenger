@@ -1,6 +1,6 @@
 //! Devices, sessions and refresh-token rotation.
 
-use crate::models::{DeviceRow, SessionAuthRow, SessionListRow};
+use crate::models::{DeviceRow, MyDeviceRow, SessionAuthRow, SessionListRow};
 use crate::{Store, StoreError, map_db_error};
 
 fn now() -> i64 {
@@ -50,6 +50,23 @@ impl Store {
             .bind(user_id)
             .bind(device_id.to_string())
             .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// All devices of a user, with a flag telling whether each has published
+    /// E2EE keys. Unlike `device_keys_for_user`, this lists devices even before
+    /// they have keys, so clients can show and manage the full device roster.
+    pub async fn devices_for_user(&self, user_id: i64) -> Result<Vec<MyDeviceRow>, StoreError> {
+        let sql = self.sql(
+            "SELECT d.id AS device_pk, d.device_id, d.name, d.created_at, d.last_seen, \
+             CASE WHEN k.device_pk IS NULL THEN 0 ELSE 1 END AS has_keys \
+             FROM devices d \
+             LEFT JOIN device_keys k ON k.device_pk = d.id AND k.user_id = d.user_id \
+             WHERE d.user_id = ? ORDER BY d.created_at ASC",
+        );
+        Ok(sqlx::query_as::<sqlx::Any, MyDeviceRow>(&sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
             .await?)
     }
 

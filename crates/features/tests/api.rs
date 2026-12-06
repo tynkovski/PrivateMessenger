@@ -1141,3 +1141,81 @@ async fn e2ee_device_keys_require_a_shared_chat() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn my_devices_lists_all_devices_and_flags_current() {
+    let (router, _dir) = test_app().await;
+    let (alice, _alice_id) = register(&router, "alice").await;
+
+    // The first device publishes E2EE keys.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "PUT",
+            "/v1/e2ee/keys",
+            Some(&alice),
+            json!({
+                "identity_key": base64_of(33, 3),
+                "registration_id": 1,
+                "signed_prekey_id": 2,
+                "signed_prekey": base64_of(32, 1),
+                "signed_prekey_signature": base64_of(64, 2),
+                "one_time_prekeys": [],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "publish keys: {body}");
+
+    // A second device logs in.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({
+                "username": "alice",
+                "password": "correct horse battery",
+                "device_id": "alice-tablet",
+                "device_name": "tablet",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login: {body}");
+    let tablet = body["access_token"].as_str().unwrap().to_string();
+
+    let (status, body) = call(&router, bearer("GET", "/v1/me/devices".to_string(), &alice)).await;
+    assert_eq!(status, StatusCode::OK, "devices: {body}");
+    let devices = body.as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let phone = devices
+        .iter()
+        .find(|device| device["device_id"] == "alice-device")
+        .unwrap();
+    assert_eq!(phone["current"], true);
+    assert_eq!(phone["has_keys"], true);
+    let tablet_entry = devices
+        .iter()
+        .find(|device| device["device_id"] == "alice-tablet")
+        .unwrap();
+    assert_eq!(tablet_entry["current"], false);
+    assert_eq!(tablet_entry["has_keys"], false);
+
+    // The tablet's own view flips `current`.
+    let (status, body) = call(
+        &router,
+        bearer("GET", "/v1/me/devices".to_string(), &tablet),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tablet_entry = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["device_id"] == "alice-tablet")
+        .unwrap()
+        .clone();
+    assert_eq!(tablet_entry["current"], true);
+}
