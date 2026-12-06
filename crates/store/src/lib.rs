@@ -13,7 +13,7 @@ mod sealed;
 mod sessions;
 mod users;
 
-pub use messages::{InsertOutcome, NewMessageRecord};
+pub use messages::{InsertOutcome, MessageEnvelopeRecord, NewMessageRecord};
 pub use models::*;
 pub use sealed::SealedInsert;
 
@@ -321,6 +321,26 @@ mod tests {
         assert_eq!(
             rewrite_placeholders("WHERE data ?& ARRAY['a'] AND x = ?"),
             "WHERE data ?& ARRAY['a'] AND x = $1"
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_table_has_no_ciphertext_column() {
+        use sqlx::Row;
+        let store = Store::connect("sqlite::memory:", 1).await.unwrap();
+        store.migrate().await.unwrap();
+        let columns = sqlx::query("PRAGMA table_info(messages)")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let names: Vec<String> = columns
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect();
+        assert!(names.iter().any(|name| name == "id"));
+        assert!(
+            !names.iter().any(|name| name == "ciphertext"),
+            "messages.ciphertext must be dropped by migration 0005; columns: {names:?}"
         );
     }
 }

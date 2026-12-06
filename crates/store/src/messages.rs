@@ -2,6 +2,7 @@
 
 use crate::models::{MessageAttachmentRow, MessageRow, ReactionRow};
 use crate::{Store, StoreError, placeholders};
+use std::collections::HashMap;
 
 /// Result of an idempotent message insert.
 #[derive(Debug, Clone, Copy)]
@@ -10,71 +11,27 @@ pub struct InsertOutcome {
     pub created: bool,
 }
 
+/// One ciphertext addressed to a single recipient device.
+#[derive(Debug, Clone)]
+pub struct MessageEnvelopeRecord {
+    pub recipient_user_id: i64,
+    pub recipient_device_pk: i64,
+    pub ciphertext: String,
+}
+
 /// A message prepared for atomic batch insertion.
 #[derive(Debug, Clone)]
 pub struct NewMessageRecord {
     pub client_id: Option<String>,
-    pub ciphertext: String,
     pub content_type: String,
     pub sender_key_id: Option<String>,
     pub reply_to: Option<i64>,
     pub attachment_ids: Vec<i64>,
+    /// Per-device ciphertexts. A message must address at least one device.
+    pub envelopes: Vec<MessageEnvelopeRecord>,
 }
 
-#[allow(clippy::too_many_arguments)]
 impl Store {
-    pub async fn insert_message(
-        &self,
-        chat_id: i64,
-        sender_id: i64,
-        client_id: Option<&str>,
-        ciphertext: &str,
-        content_type: &str,
-        sender_key_id: Option<&str>,
-        reply_to: Option<i64>,
-        created_at: i64,
-    ) -> Result<InsertOutcome, StoreError> {
-        let sql = self.sql(
-            "INSERT INTO messages (chat_id, sender_id, client_id, ciphertext, content_type, \
-             sender_key_id, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
-        );
-        let inserted = sqlx::query_scalar::<sqlx::Any, i64>(&sql)
-            .bind(chat_id)
-            .bind(sender_id)
-            .bind(client_id.map(|value| value.to_string()))
-            .bind(ciphertext.to_string())
-            .bind(content_type.to_string())
-            .bind(sender_key_id.map(|value| value.to_string()))
-            .bind(reply_to)
-            .bind(created_at)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(id) = inserted {
-            return Ok(InsertOutcome { id, created: true });
-        }
-
-        // Conflict on (chat_id, client_id): return the existing row.
-        match client_id {
-            Some(client_id) => {
-                let sql =
-                    self.sql("SELECT id FROM messages WHERE chat_id = ? AND client_id = ? LIMIT 1");
-                let existing = sqlx::query_scalar::<sqlx::Any, i64>(&sql)
-                    .bind(chat_id)
-                    .bind(client_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?;
-                existing
-                    .map(|id| InsertOutcome { id, created: false })
-                    .ok_or_else(|| {
-                        StoreError::Invalid("message conflict without an existing row".into())
-                    })
-            }
-            None => Err(StoreError::Invalid("message insert returned no id".into())),
-        }
-    }
-
     /// Inserts a batch of messages (plus their attachments and chat touch) in a
     /// single transaction. On any error the whole batch is rolled back, so a
     /// failure mid-way never leaves partially written messages behind.
@@ -87,8 +44,8 @@ impl Store {
         messages: &[NewMessageRecord],
     ) -> Result<Vec<InsertOutcome>, StoreError> {
         let insert_sql = self.sql(
-            "INSERT INTO messages (chat_id, sender_id, client_id, ciphertext, content_type, \
-             sender_key_id, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO messages (chat_id, sender_id, client_id, content_type, \
+             sender_key_id, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
         );
         let select_sql =
@@ -101,17 +58,24 @@ impl Store {
             "INSERT INTO message_attachments (message_id, file_id, position) VALUES (?, ?, ?) \
              ON CONFLICT(message_id, file_id) DO NOTHING",
         );
+        let env_insert_sql = self.sql(
+            "INSERT INTO message_envelopes (message_id, recipient_user_id, recipient_device_pk, \
+             ciphertext) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(message_id, recipient_device_pk) DO UPDATE SET \
+             recipient_user_id = excluded.recipient_user_id, ciphertext = excluded.ciphertext",
+        );
         let touch_sql = self.sql("UPDATE chats SET updated_at = ? WHERE id = ?");
 
         let mut tx = self.pool.begin().await?;
         let mut outcomes = Vec::with_capacity(messages.len());
         let mut touched = false;
         for message in messages {
+            // Messages no longer store any shared ciphertext; every copy lives in
+            // a per-device envelope inserted below.
             let inserted = sqlx::query_scalar::<sqlx::Any, i64>(&insert_sql)
                 .bind(chat_id)
                 .bind(sender_id)
                 .bind(message.client_id.clone())
-                .bind(message.ciphertext.clone())
                 .bind(message.content_type.clone())
                 .bind(message.sender_key_id.clone())
                 .bind(message.reply_to)
@@ -154,6 +118,17 @@ impl Store {
                     .bind(position as i64)
                     .execute(&mut *tx)
                     .await?;
+            }
+            if outcome.created {
+                for envelope in &message.envelopes {
+                    sqlx::query(&env_insert_sql)
+                        .bind(outcome.id)
+                        .bind(envelope.recipient_user_id)
+                        .bind(envelope.recipient_device_pk)
+                        .bind(envelope.ciphertext.clone())
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
             if outcome.created {
                 touched = true;
@@ -205,25 +180,31 @@ impl Store {
         before: Option<i64>,
         after: Option<i64>,
         since: Option<i64>,
+        device_pk: i64,
     ) -> Result<Vec<MessageRow>, StoreError> {
-        let mut query = String::from("SELECT * FROM messages WHERE chat_id = ?");
-        let mut binds: Vec<i64> = vec![chat_id];
+        // A message is visible to a device only if it was addressed to it.
+        let mut query = String::from(
+            "SELECT m.* FROM messages m WHERE m.chat_id = ? \
+             AND EXISTS (SELECT 1 FROM message_envelopes e \
+                 WHERE e.message_id = m.id AND e.recipient_device_pk = ?)",
+        );
+        let mut binds: Vec<i64> = vec![chat_id, device_pk];
         if let Some(since) = since {
-            query.push_str(" AND created_at >= ?");
+            query.push_str(" AND m.created_at >= ?");
             binds.push(since);
         }
         let descending = after.is_none();
         if let Some(cursor) = after {
-            query.push_str(" AND id > ?");
+            query.push_str(" AND m.id > ?");
             binds.push(cursor);
         } else if let Some(cursor) = before {
-            query.push_str(" AND id < ?");
+            query.push_str(" AND m.id < ?");
             binds.push(cursor);
         }
         if descending {
-            query.push_str(" ORDER BY id DESC LIMIT ?");
+            query.push_str(" ORDER BY m.id DESC LIMIT ?");
         } else {
-            query.push_str(" ORDER BY id ASC LIMIT ?");
+            query.push_str(" ORDER BY m.id ASC LIMIT ?");
         }
         let sql = self.sql(&query);
         let mut statement = sqlx::query_as::<sqlx::Any, MessageRow>(&sql);
@@ -242,6 +223,7 @@ impl Store {
         &self,
         chat_ids: &[i64],
         viewer_id: i64,
+        device_pk: i64,
     ) -> Result<Vec<MessageRow>, StoreError> {
         if chat_ids.is_empty() {
             return Ok(Vec::new());
@@ -252,14 +234,17 @@ impl Store {
              (SELECT m2.chat_id, MAX(m2.id) AS mid FROM messages m2 \
               JOIN chat_members cm ON cm.chat_id = m2.chat_id AND cm.user_id = ? \
               WHERE m2.chat_id IN ({list}) AND m2.deleted_at IS NULL \
-              AND m2.created_at >= cm.joined_at GROUP BY m2.chat_id) t ON t.mid = m.id"
+              AND m2.created_at >= cm.joined_at \
+              AND EXISTS (SELECT 1 FROM message_envelopes e \
+                  WHERE e.message_id = m2.id AND e.recipient_device_pk = ?) \
+              GROUP BY m2.chat_id) t ON t.mid = m.id"
         );
         let sql = self.sql(&query);
         let mut query = sqlx::query_as::<sqlx::Any, MessageRow>(&sql).bind(viewer_id);
         for id in chat_ids {
             query = query.bind(*id);
         }
-        Ok(query.fetch_all(&self.pool).await?)
+        Ok(query.bind(device_pk).fetch_all(&self.pool).await?)
     }
 
     pub async fn attachments_for_messages(
@@ -318,37 +303,68 @@ impl Store {
             .await?)
     }
 
+    /// Replaces the message body. Editing a message replaces the whole envelope
+    /// set; the shared `ciphertext` column stays empty.
     pub async fn update_message(
         &self,
         id: i64,
         sender_id: i64,
-        ciphertext: &str,
         content_type: &str,
         sender_key_id: Option<&str>,
+        envelopes: &[MessageEnvelopeRecord],
     ) -> Result<bool, StoreError> {
-        let sql = self.sql(
-            "UPDATE messages SET ciphertext = ?, content_type = ?, sender_key_id = ?, \
+        let update = self.sql(
+            "UPDATE messages SET content_type = ?, sender_key_id = ?, \
              edited_at = ? WHERE id = ? AND sender_id = ? AND deleted_at IS NULL",
         );
-        let result = sqlx::query(&sql)
-            .bind(ciphertext.to_string())
+        let delete_env = self.sql("DELETE FROM message_envelopes WHERE message_id = ?");
+        let insert_env = self.sql(
+            "INSERT INTO message_envelopes (message_id, recipient_user_id, recipient_device_pk, \
+             ciphertext) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(message_id, recipient_device_pk) DO UPDATE SET \
+             recipient_user_id = excluded.recipient_user_id, ciphertext = excluded.ciphertext",
+        );
+
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(&update)
             .bind(content_type.to_string())
             .bind(sender_key_id.map(|value| value.to_string()))
             .bind(messenger_domain::now_ms())
             .bind(id)
             .bind(sender_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(&delete_env).bind(id).execute(&mut *tx).await?;
+        for envelope in envelopes {
+            sqlx::query(&insert_env)
+                .bind(id)
+                .bind(envelope.recipient_user_id)
+                .bind(envelope.recipient_device_pk)
+                .bind(envelope.ciphertext.clone())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn soft_delete_message(&self, id: i64) -> Result<(), StoreError> {
-        let sql = self.sql("UPDATE messages SET deleted_at = ?, ciphertext = '' WHERE id = ?");
-        sqlx::query(&sql)
+        // Keep the envelope rows (so addressed devices still see the tombstone)
+        // but erase their ciphertext.
+        let update = self.sql("UPDATE messages SET deleted_at = ? WHERE id = ?");
+        let clear = self.sql("UPDATE message_envelopes SET ciphertext = '' WHERE message_id = ?");
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&update)
             .bind(messenger_domain::now_ms())
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query(&clear).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -380,17 +396,20 @@ impl Store {
         chat_id: i64,
         since: Option<i64>,
         limit: i64,
+        device_pk: i64,
     ) -> Result<Vec<MessageRow>, StoreError> {
         let mut query = String::from(
-            "SELECT * FROM messages WHERE chat_id = ? AND pinned_at IS NOT NULL \
-             AND deleted_at IS NULL",
+            "SELECT m.* FROM messages m WHERE m.chat_id = ? AND m.pinned_at IS NOT NULL \
+             AND m.deleted_at IS NULL \
+             AND EXISTS (SELECT 1 FROM message_envelopes e \
+                 WHERE e.message_id = m.id AND e.recipient_device_pk = ?)",
         );
-        let mut binds = vec![chat_id];
+        let mut binds = vec![chat_id, device_pk];
         if let Some(since) = since {
-            query.push_str(" AND created_at >= ?");
+            query.push_str(" AND m.created_at >= ?");
             binds.push(since);
         }
-        query.push_str(" ORDER BY pinned_at DESC LIMIT ?");
+        query.push_str(" ORDER BY m.pinned_at DESC LIMIT ?");
         let sql = self.sql(&query);
         let mut statement = sqlx::query_as::<sqlx::Any, MessageRow>(&sql);
         for value in binds {
@@ -462,22 +481,48 @@ impl Store {
         device_pk: i64,
         limit: i64,
     ) -> Result<Vec<MessageRow>, StoreError> {
+        // A message reaches a device only through its own envelope, so this is
+        // an inner join: devices without an envelope never see it.
         let sql = self.sql(
             "SELECT m.* FROM messages m \
              JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ? \
+             JOIN message_envelopes e ON e.message_id = m.id AND e.recipient_device_pk = ? \
              LEFT JOIN message_acks a ON a.message_id = m.id AND a.user_id = ? \
                   AND a.device_pk = ? \
-             WHERE a.message_id IS NULL AND m.deleted_at IS NULL AND m.sender_id <> ? \
+             WHERE a.message_id IS NULL AND m.deleted_at IS NULL \
              AND m.created_at >= cm.joined_at \
              ORDER BY m.id ASC LIMIT ?",
         );
         Ok(sqlx::query_as::<sqlx::Any, MessageRow>(&sql)
             .bind(user_id)
-            .bind(user_id)
             .bind(device_pk)
             .bind(user_id)
+            .bind(device_pk)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// Ciphertexts addressed to a specific device for the given messages.
+    pub async fn envelope_ciphertexts(
+        &self,
+        device_pk: i64,
+        message_ids: &[i64],
+    ) -> Result<HashMap<i64, String>, StoreError> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = placeholders(message_ids.len());
+        let query = format!(
+            "SELECT message_id, ciphertext FROM message_envelopes \
+             WHERE recipient_device_pk = ? AND message_id IN ({list})"
+        );
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, (i64, String)>(&sql).bind(device_pk);
+        for id in message_ids {
+            statement = statement.bind(*id);
+        }
+        let rows = statement.fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 }

@@ -21,6 +21,7 @@ pub enum Outgoing {
 struct Connection {
     id: u64,
     session_id: i64,
+    device_pk: i64,
     tx: mpsc::Sender<Outgoing>,
 }
 
@@ -59,6 +60,7 @@ impl Hub {
         &self,
         user_id: i64,
         session_id: i64,
+        device_pk: i64,
         tx: mpsc::Sender<Outgoing>,
     ) -> Option<u64> {
         if self.connection_count() >= self.max_total {
@@ -73,6 +75,7 @@ impl Hub {
         connections.push(Connection {
             id: connection_id,
             session_id,
+            device_pk,
             tx,
         });
         Some(connection_id)
@@ -129,6 +132,30 @@ impl Hub {
                 self.send_to(*user_id, frame);
             }
         }
+    }
+
+    /// Sends a frame only to the connections of a specific device.
+    ///
+    /// Device-targeted messages must not reach the recipient's other devices
+    /// (their ciphertext would not decrypt anyway, but it also leaks routing).
+    pub fn send_to_device(&self, user_id: i64, device_pk: i64, frame: &Value) -> bool {
+        let empty = match self.inner.get_mut(&user_id) {
+            Some(mut connections) => {
+                connections.retain(|connection| {
+                    connection.device_pk != device_pk
+                        || connection
+                            .tx
+                            .try_send(Outgoing::Json(frame.clone()))
+                            .is_ok()
+                });
+                connections.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.inner.remove(&user_id);
+        }
+        !empty
     }
 
     /// Closes and drops every connection belonging to a session.
@@ -249,7 +276,7 @@ mod tests {
     fn registers_and_broadcasts_once_per_user() {
         let hub = Hub::new();
         let (tx, mut rx) = channel();
-        hub.register(1, 10, tx).unwrap();
+        hub.register(1, 10, 0, tx).unwrap();
         let frame = json!({"type": "ping"});
         hub.broadcast(&[1, 1, 2], &frame);
         assert!(hub.is_online(1));
@@ -260,7 +287,7 @@ mod tests {
     fn unregister_removes_offline_user() {
         let hub = Hub::new();
         let (tx, _rx) = channel();
-        let id = hub.register(7, 70, tx).unwrap();
+        let id = hub.register(7, 70, 0, tx).unwrap();
         hub.unregister(7, id);
         assert!(!hub.is_online(7));
     }
@@ -270,8 +297,8 @@ mod tests {
         let hub = Hub::new();
         let (old_tx, mut old_rx) = channel();
         let (new_tx, mut new_rx) = channel();
-        hub.register(1, 10, old_tx).unwrap();
-        hub.register(1, 11, new_tx).unwrap();
+        hub.register(1, 10, 100, old_tx).unwrap();
+        hub.register(1, 11, 101, new_tx).unwrap();
         hub.close_session(10, 1000, "revoked");
         assert!(matches!(old_rx.try_recv(), Ok(Outgoing::Close { .. })));
         assert!(new_rx.try_recv().is_err());
@@ -284,7 +311,7 @@ mod tests {
         // Capacity 1 is filled by the first send; the second one overflows and
         // the connection is dropped instead of buffering without bound.
         let (tx, mut rx) = mpsc::channel(1);
-        hub.register(1, 10, tx).unwrap();
+        hub.register(1, 10, 0, tx).unwrap();
         assert!(hub.send_to(1, &json!({"n": 1})));
         // Not reading: the next send finds the queue full and drops the client.
         hub.send_to(1, &json!({"n": 2}));
@@ -296,12 +323,25 @@ mod tests {
     fn enforces_per_user_and_total_limits() {
         let hub = Hub::with_limits(1, 2);
         let (tx, _rx) = channel();
-        assert!(hub.register(1, 10, tx).is_some());
+        assert!(hub.register(1, 10, 0, tx).is_some());
         let (tx, _rx) = channel();
-        assert!(hub.register(1, 11, tx).is_none(), "per-user limit");
+        assert!(hub.register(1, 11, 0, tx).is_none(), "per-user limit");
         let (tx, _rx) = channel();
-        assert!(hub.register(2, 20, tx).is_some());
+        assert!(hub.register(2, 20, 0, tx).is_some());
         let (tx, _rx) = channel();
-        assert!(hub.register(3, 30, tx).is_none(), "global limit");
+        assert!(hub.register(3, 30, 0, tx).is_none(), "global limit");
+    }
+
+    #[test]
+    fn device_targeting_only_reaches_the_addressed_device() {
+        let hub = Hub::new();
+        let (phone_tx, mut phone_rx) = channel();
+        let (tablet_tx, mut tablet_rx) = channel();
+        hub.register(1, 10, 100, phone_tx).unwrap();
+        hub.register(1, 11, 101, tablet_tx).unwrap();
+        hub.send_to_device(1, 101, &json!({"for": "tablet"}));
+        assert!(matches!(tablet_rx.try_recv(), Ok(Outgoing::Json(_))));
+        assert!(phone_rx.try_recv().is_err());
+        assert!(hub.is_online(1));
     }
 }

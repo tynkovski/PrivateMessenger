@@ -263,17 +263,34 @@ everyone and emits `chat.deleted`.
 
 ### POST /v1/chats/{id}/messages
 
-Bulk create (1..=`max_bulk_messages`):
+Bulk create (1..=`max_bulk_messages`). Every message is delivered per device:
+the client encrypts separately for each target device (Signal sessions are per
+device pair) and sends `envelopes`:
 
 ```json
 {"messages":[
-  {"client_id":"uuid-1","ciphertext":"base64","content_type":"text",
-   "sender_key_id":"group-key-1","reply_to":41,"attachment_ids":[9]}
+  {"client_id":"uuid-1",
+   "envelopes":[
+     {"recipient_user_id":2,"device_id":"phone","ciphertext":"base64"},
+     {"recipient_user_id":2,"device_id":"tablet","ciphertext":"base64"}
+   ],
+   "content_type":"text","sender_key_id":"group-key-1",
+   "reply_to":41,"attachment_ids":[9]}
 ]}
 ```
 
-- `ciphertext` is required and opaque; `content_type` is `[a-zA-Z0-9._-]{1,32}`
-  (default `text`).
+- `envelopes` must be non-empty; each entry is one opaque `ciphertext` for one
+  device. `content_type` is `[a-zA-Z0-9._-]{1,32}` (default `text`).
+- Every recipient must be a chat member and the addressed device must exist;
+  duplicate `(recipient_user_id, device_id)` pairs are rejected.
+- A message is visible to a device only if it was addressed to that device. It
+  does not appear in another device's history or pending queue. Include an
+  envelope for each of your **own other devices** if you want them to receive
+  it; the originating device already has the message and is skipped on the
+  WebSocket push. Group messages that use sender keys can put the same
+  ciphertext in every envelope.
+- `MessageDto.ciphertext` in every response is the ciphertext for the calling
+  device.
 - `(chat_id, client_id)` is unique: retries return the existing message and do
   not broadcast twice.
 - `reply_to` must point to a live message in the same chat that you can see
@@ -289,7 +306,8 @@ Query: `limit` (default 50, max 100) and **either** `before=<id>` (older page)
 results start at your join time; history from before you joined is not returned.
 Deleted messages
 are tombstones: `deleted_at` set, `ciphertext` empty, attachments/reactions
-omitted.
+omitted. A message is returned only to the devices it was addressed to, with
+that device's `ciphertext`.
 
 ```json
 {"messages":[...],"has_more":true}
@@ -298,10 +316,12 @@ omitted.
 ### PATCH /v1/messages/{id}
 
 ```json
-{"ciphertext":"base64","content_type":"text","sender_key_id":null}
+{"envelopes":[{"recipient_user_id":2,"device_id":"phone","ciphertext":"base64"}],
+ "content_type":"text","sender_key_id":null}
 ```
 
-Sender only; sets `edited_at`.
+Sender only; sets `edited_at`. Editing replaces the whole `envelopes` set,
+mirroring the send request.
 
 ### DELETE /v1/messages/{id}
 

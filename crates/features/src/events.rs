@@ -20,16 +20,17 @@ pub fn broadcast_user(state: &AppState, user_id: i64, frame: Value) {
     state.hub.send_to(user_id, &frame);
 }
 
+/// Sends a frame to one specific device of a user. Used for device-targeted
+/// message ciphertexts, which must not reach the recipient's other devices.
+pub fn broadcast_user_device(state: &AppState, user_id: i64, device_pk: i64, frame: Value) {
+    state.hub.send_to_device(user_id, device_pk, &frame);
+}
+
 // ---------- messages ----------
 
 /// A single new message (kept for backwards compatibility with the old shape).
 pub fn message_new_single(message: &MessageDto) -> Value {
     json!({"type": "message.new", "message": message})
-}
-
-/// A bulk batch: one frame carries an array of messages.
-pub fn message_new_batch(messages: &[MessageDto]) -> Value {
-    json!({"type": "message.new", "messages": messages})
 }
 
 pub fn message_edited(message: &MessageDto) -> Value {

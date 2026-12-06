@@ -117,7 +117,10 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let capacity = state.settings.ws_channel_capacity.max(1);
     let (tx, mut rx) = mpsc::channel::<Outgoing>(capacity);
-    let Some(connection_id) = state.hub.register(auth.user.id, auth.session.id, tx) else {
+    let Some(connection_id) = state
+        .hub
+        .register(auth.user.id, auth.session.id, auth.device_pk, tx)
+    else {
         let _ = sink
             .send(Message::Close(Some(CloseFrame {
                 code: 1013,

@@ -8,11 +8,23 @@ use messenger_store::{MessageRow, ReactionRow};
 use std::collections::HashMap;
 
 /// Loads attachments and reactions for a batch of messages and maps rows to DTOs.
-pub async fn render_messages(state: &AppState, rows: Vec<MessageRow>) -> Result<Vec<MessageDto>> {
+///
+/// `device_pk` selects the caller's ciphertext: every message stores one
+/// envelope per recipient device.
+pub async fn render_messages(
+    state: &AppState,
+    rows: Vec<MessageRow>,
+    device_pk: i64,
+) -> Result<Vec<MessageDto>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+
+    // Per-device ciphertexts live in `message_envelopes`; the message row no
+    // longer carries any ciphertext of its own.
+    let envelopes = state.store.envelope_ciphertexts(device_pk, &ids).await?;
+
     let attachments = state.store.attachments_for_messages(&ids).await?;
     let reactions = state.store.reactions_for_messages(&ids).await?;
 
@@ -42,16 +54,24 @@ pub async fn render_messages(state: &AppState, rows: Vec<MessageRow>) -> Result<
     Ok(rows
         .into_iter()
         .map(|row| {
+            let ciphertext = envelopes
+                .get(&row.id)
+                .map(String::as_str)
+                .unwrap_or_default();
             let attachments = files_by_message.remove(&row.id).unwrap_or_default();
             let reactions =
                 grouped_reactions(&reactions_by_message.remove(&row.id).unwrap_or_default());
-            message_dto(&row, attachments, reactions)
+            message_dto(&row, ciphertext, attachments, reactions)
         })
         .collect())
 }
 
-pub async fn render_message(state: &AppState, row: MessageRow) -> Result<MessageDto> {
-    let mut messages = render_messages(state, vec![row]).await?;
+pub async fn render_message(
+    state: &AppState,
+    row: MessageRow,
+    device_pk: i64,
+) -> Result<MessageDto> {
+    let mut messages = render_messages(state, vec![row], device_pk).await?;
     Ok(messages.remove(0))
 }
 
@@ -59,11 +79,12 @@ pub async fn render_last_message(
     state: &AppState,
     chat_id: i64,
     since: Option<i64>,
+    device_pk: i64,
 ) -> Result<Option<MessageDto>> {
     let rows = state
         .store
-        .messages_page(chat_id, 1, None, None, since)
+        .messages_page(chat_id, 1, None, None, since, device_pk)
         .await?;
-    let mut messages = render_messages(state, rows).await?;
+    let mut messages = render_messages(state, rows, device_pk).await?;
     Ok(messages.pop())
 }

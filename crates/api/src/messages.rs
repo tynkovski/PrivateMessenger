@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub struct NewMessage {
     #[serde(default)]
     pub client_id: Option<String>,
-    pub ciphertext: String,
     #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
@@ -16,6 +15,11 @@ pub struct NewMessage {
     pub reply_to: Option<i64>,
     #[serde(default)]
     pub attachment_ids: Vec<i64>,
+    /// Per-recipient-device ciphertexts. Every message must address at least one
+    /// device; the server stores one opaque copy per device and never a shared
+    /// ciphertext.
+    #[serde(default)]
+    pub envelopes: Vec<MessageEnvelopeInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,11 +29,21 @@ pub struct SendMessagesRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditMessageRequest {
-    pub ciphertext: String,
     #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
     pub sender_key_id: Option<String>,
+    /// Replacement per-device ciphertexts (mirrors [`NewMessage::envelopes`]).
+    #[serde(default)]
+    pub envelopes: Vec<MessageEnvelopeInput>,
+}
+
+/// One ciphertext addressed to a specific recipient device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageEnvelopeInput {
+    pub recipient_user_id: i64,
+    pub device_id: String,
+    pub ciphertext: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -11,15 +11,16 @@ use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use messenger_api::{
-    EditMessageRequest, MessageDto, MessagePageQuery, MessagesResponse, NewMessage,
-    SendMessagesRequest,
+    EditMessageRequest, MessageDto, MessageEnvelopeInput, MessagePageQuery, MessagesResponse,
+    NewMessage, SendMessagesRequest,
 };
 use messenger_domain::{
-    ChatKind, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MAX_PINNED_MESSAGES, clamp_limit, now_ms,
-    validate_client_id, validate_content_type, validate_sender_key_id,
+    ChatKind, DEFAULT_PAGE_SIZE, MAX_DEVICE_ID_LEN, MAX_MESSAGE_ENVELOPES, MAX_PAGE_SIZE,
+    MAX_PINNED_MESSAGES, clamp_limit, now_ms, validate_client_id, validate_content_type,
+    validate_sender_key_id,
 };
-use messenger_store::{MemberOnlyRow, MessageRow, NewMessageRecord};
-use std::collections::HashSet;
+use messenger_store::{MemberOnlyRow, MessageEnvelopeRecord, MessageRow, NewMessageRecord};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub fn routes() -> Router<AppState> {
@@ -89,7 +90,18 @@ fn validate_ciphertext(state: &AppState, ciphertext: &str) -> Result<()> {
 }
 
 fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
-    validate_ciphertext(state, &message.ciphertext)?;
+    // A message is either a single shared ciphertext (legacy/group path) or a
+    // set of per-device envelopes, never both.
+    if message.envelopes.is_empty() {
+        return Err(AppError::BadRequest(
+            "a message must address at least one device via envelopes".to_string(),
+        ));
+    }
+    if message.envelopes.len() > MAX_MESSAGE_ENVELOPES {
+        return Err(AppError::BadRequest(format!(
+            "at most {MAX_MESSAGE_ENVELOPES} envelopes per message"
+        )));
+    }
     validate_content_type(message.content_type.as_deref().unwrap_or("text"))
         .map_err(AppError::BadRequest)?;
     if let Some(client_id) = &message.client_id {
@@ -105,6 +117,56 @@ fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validates and resolves per-device ciphertext envelopes.
+///
+async fn resolve_envelopes(
+    state: &AppState,
+    chat_id: i64,
+    inputs: &[MessageEnvelopeInput],
+) -> Result<Vec<MessageEnvelopeRecord>> {
+    if inputs.len() > MAX_MESSAGE_ENVELOPES {
+        return Err(AppError::BadRequest(format!(
+            "at most {MAX_MESSAGE_ENVELOPES} envelopes per message"
+        )));
+    }
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One membership query for the whole batch.
+    let members: HashSet<i64> = state.store.member_ids(chat_id).await?.into_iter().collect();
+    let mut seen: HashSet<(i64, String)> = HashSet::new();
+    let mut records = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if !members.contains(&input.recipient_user_id) {
+            return Err(AppError::Forbidden(
+                "envelope recipient is not a member of this chat".to_string(),
+            ));
+        }
+        if input.device_id.is_empty() || input.device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(AppError::BadRequest(
+                "invalid envelope device_id".to_string(),
+            ));
+        }
+        validate_ciphertext(state, &input.ciphertext)?;
+        if !seen.insert((input.recipient_user_id, input.device_id.clone())) {
+            return Err(AppError::BadRequest(
+                "duplicate envelope for a device".to_string(),
+            ));
+        }
+        let device_pk = state
+            .store
+            .device_pk(input.recipient_user_id, &input.device_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("recipient device not found".to_string()))?;
+        records.push(MessageEnvelopeRecord {
+            recipient_user_id: input.recipient_user_id,
+            recipient_device_pk: device_pk,
+            ciphertext: input.ciphertext.clone(),
+        });
+    }
+    Ok(records)
 }
 
 pub async fn send(
@@ -129,7 +191,6 @@ pub async fn send(
             state.settings.max_bulk_messages
         )));
     }
-    let single_request = request.messages.len() == 1;
     let created_at = now_ms();
     let mut prepared: Vec<NewMessageRecord> = Vec::with_capacity(request.messages.len());
 
@@ -167,17 +228,18 @@ pub async fn send(
             }
         }
 
+        let envelopes = resolve_envelopes(&state, chat_id, &new_message.envelopes).await?;
         let content_type = new_message
             .content_type
             .clone()
             .unwrap_or_else(|| "text".to_string());
         prepared.push(NewMessageRecord {
             client_id: new_message.client_id.clone(),
-            ciphertext: new_message.ciphertext.clone(),
             content_type,
             sender_key_id: new_message.sender_key_id.clone(),
             reply_to: new_message.reply_to,
             attachment_ids: new_message.attachment_ids.clone(),
+            envelopes,
         });
     }
 
@@ -197,14 +259,36 @@ pub async fn send(
             rows.push(row);
         }
     }
-    let messages = render_messages(&state, rows).await?;
+    let messages = render_messages(&state, rows, auth.device_pk).await?;
 
-    let frame = if single_request && messages.len() == 1 {
-        events::message_new_single(&messages[0])
-    } else {
-        events::message_new_batch(&messages)
-    };
-    broadcast_chat(&state, chat_id, frame).await?;
+    // Every message is pushed per addressed device with that device's own
+    // envelope; the originating device already has it from the HTTP response.
+    let by_id: HashMap<i64, MessageDto> = messages
+        .iter()
+        .cloned()
+        .map(|message| (message.id, message))
+        .collect();
+    for (outcome, prepared_message) in outcomes.iter().zip(prepared.iter()) {
+        if !outcome.created {
+            continue;
+        }
+        let Some(base) = by_id.get(&outcome.id) else {
+            continue;
+        };
+        for envelope in &prepared_message.envelopes {
+            if envelope.recipient_device_pk == auth.device_pk {
+                continue;
+            }
+            let mut dto = base.clone();
+            dto.ciphertext = envelope.ciphertext.clone();
+            events::broadcast_user_device(
+                &state,
+                envelope.recipient_user_id,
+                envelope.recipient_device_pk,
+                events::message_new_single(&dto),
+            );
+        }
+    }
 
     Ok(Json(MessagesResponse {
         messages,
@@ -233,7 +317,14 @@ pub async fn list(
     };
     let rows = state
         .store
-        .messages_page(chat_id, limit + 1, query.before, query.after, since)
+        .messages_page(
+            chat_id,
+            limit + 1,
+            query.before,
+            query.after,
+            since,
+            auth.device_pk,
+        )
         .await?;
     let mut rows = rows;
     let has_more = rows.len() as i64 > limit;
@@ -247,7 +338,7 @@ pub async fn list(
             rows.drain(0..excess);
         }
     }
-    let messages = render_messages(&state, rows).await?;
+    let messages = render_messages(&state, rows, auth.device_pk).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -264,7 +355,12 @@ pub async fn edit(
             "you can only edit your own messages".to_string(),
         ));
     }
-    validate_ciphertext(&state, &request.ciphertext)?;
+    let envelopes = resolve_envelopes(&state, chat_id, &request.envelopes).await?;
+    if envelopes.is_empty() {
+        return Err(AppError::BadRequest(
+            "an edit must address at least one device via envelopes".to_string(),
+        ));
+    }
     let content_type = request
         .content_type
         .clone()
@@ -276,9 +372,9 @@ pub async fn edit(
         .update_message(
             id,
             auth.user.id,
-            &request.ciphertext,
             &content_type,
             request.sender_key_id.as_deref(),
+            &envelopes,
         )
         .await?;
     if !updated {
@@ -289,8 +385,21 @@ pub async fn edit(
         .message_by_id(id)
         .await?
         .ok_or_else(|| AppError::NotFound("message not found".to_string()))?;
-    let dto = render_message(&state, row).await?;
-    broadcast_chat(&state, message.chat_id, events::message_edited(&dto)).await?;
+    let dto = render_message(&state, row, auth.device_pk).await?;
+    // Replace each addressed device's ciphertext.
+    for envelope in &envelopes {
+        if envelope.recipient_device_pk == auth.device_pk {
+            continue;
+        }
+        let mut device_dto = dto.clone();
+        device_dto.ciphertext = envelope.ciphertext.clone();
+        events::broadcast_user_device(
+            &state,
+            envelope.recipient_user_id,
+            envelope.recipient_device_pk,
+            events::message_edited(&device_dto),
+        );
+    }
     Ok(Json(dto))
 }
 
@@ -374,11 +483,11 @@ pub async fn pins(
     };
     let mut rows = state
         .store
-        .pinned_messages(chat_id, since, MAX_PINNED_MESSAGES + 1)
+        .pinned_messages(chat_id, since, MAX_PINNED_MESSAGES + 1, auth.device_pk)
         .await?;
     let has_more = rows.len() as i64 > MAX_PINNED_MESSAGES;
     rows.truncate(MAX_PINNED_MESSAGES as usize);
-    let messages = render_messages(&state, rows).await?;
+    let messages = render_messages(&state, rows, auth.device_pk).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 

@@ -180,7 +180,6 @@ pub struct MessageRow {
     pub chat_id: i64,
     pub sender_id: i64,
     pub client_id: Option<String>,
-    pub ciphertext: String,
     pub content_type: String,
     pub sender_key_id: Option<String>,
     pub reply_to: Option<i64>,

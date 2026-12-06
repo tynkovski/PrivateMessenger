@@ -195,6 +195,10 @@ This is a backend MVP, not an audited product.
   metadata, authorised by a hashed unidentified access key, and validated by
   recipients through an Ed25519 sender-certificate chain. See
   [docs/api.md](docs/api.md#sealed-sender).
+- Multi-device delivery: every message carries a separate ciphertext per
+  recipient device (`envelopes` in the message API). History, pending queue and
+  acknowledgements are resolved per device, and WebSocket frames are delivered
+  only to the addressed device. See [docs/api.md](docs/api.md#messages).
 
 Known limitations (not yet fixed):
 

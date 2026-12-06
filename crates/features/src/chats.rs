@@ -71,6 +71,7 @@ async fn detail_for(
     viewer: i64,
     role: ChatRole,
     since: Option<i64>,
+    device_pk: i64,
 ) -> Result<ChatDetailDto> {
     let member_rows = state.store.members(chat.id).await?;
     let member_count = member_rows.len() as i64;
@@ -78,7 +79,7 @@ async fn detail_for(
         .iter()
         .map(|member| member_dto(member, viewer, state.hub.is_online(member.user_id)))
         .collect();
-    let last_message = render_last_message(state, chat.id, since).await?;
+    let last_message = render_last_message(state, chat.id, since, device_pk).await?;
     Ok(chat_detail_dto(
         chat,
         role,
@@ -160,7 +161,15 @@ pub async fn create(
         .create_chat(request.kind.as_str(), &title, auth.user.id, &member_ids)
         .await?;
     let chat = load_chat(&state, chat_id).await?;
-    let response = detail_for(&state, &chat, auth.user.id, ChatRole::Owner, None).await?;
+    let response = detail_for(
+        &state,
+        &chat,
+        auth.user.id,
+        ChatRole::Owner,
+        None,
+        auth.device_pk,
+    )
+    .await?;
     broadcast_chat(
         &state,
         chat_id,
@@ -185,10 +194,10 @@ pub async fn list(
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let last_rows = state
         .store
-        .last_messages_for_chats(&ids, auth.user.id)
+        .last_messages_for_chats(&ids, auth.user.id, auth.device_pk)
         .await?;
     let mut last_by_chat: HashMap<i64, _> = HashMap::new();
-    for message in render_messages(&state, last_rows).await? {
+    for message in render_messages(&state, last_rows, auth.device_pk).await? {
         last_by_chat.insert(message.chat_id, message);
     }
     let response = rows
@@ -207,7 +216,15 @@ pub async fn detail(
     let chat = load_chat(&state, id).await?;
     let since = history_since(&chat, &member);
     Ok(Json(
-        detail_for(&state, &chat, auth.user.id, member.role(), since).await?,
+        detail_for(
+            &state,
+            &chat,
+            auth.user.id,
+            member.role(),
+            since,
+            auth.device_pk,
+        )
+        .await?,
     ))
 }
 
@@ -257,7 +274,15 @@ pub async fn update(
     let member = require_member(&state, id, auth.user.id).await?;
     let since = history_since(&chat, &member);
     Ok(Json(
-        detail_for(&state, &chat, auth.user.id, member.role(), since).await?,
+        detail_for(
+            &state,
+            &chat,
+            auth.user.id,
+            member.role(),
+            since,
+            auth.device_pk,
+        )
+        .await?,
     ))
 }
 

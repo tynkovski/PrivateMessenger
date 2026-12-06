@@ -80,6 +80,22 @@ fn bearer(method: &str, uri: String, token: &str) -> Request<Body> {
         .unwrap()
 }
 
+/// Builds an `envelopes` array addressed to the given (user_id, device_id) pairs.
+fn envelopes(targets: &[(i64, &str)], ciphertext: &str) -> Value {
+    Value::Array(
+        targets
+            .iter()
+            .map(|(user_id, device)| {
+                json!({
+                    "recipient_user_id": user_id,
+                    "device_id": device,
+                    "ciphertext": ciphertext,
+                })
+            })
+            .collect(),
+    )
+}
+
 #[tokio::test]
 async fn health_and_capabilities_are_public() {
     let (router, _dir) = test_app().await;
@@ -170,7 +186,7 @@ async fn direct_chats_are_not_unique_per_pair() {
 #[tokio::test]
 async fn message_reaction_pin_flow() {
     let (router, _dir) = test_app().await;
-    let (alice, _) = register(&router, "alice").await;
+    let (alice, alice_id) = register(&router, "alice").await;
     let (bob, bob_id) = register(&router, "bob").await;
 
     let request = json_request(
@@ -188,8 +204,8 @@ async fn message_reaction_pin_flow() {
         &format!("/v1/chats/{chat_id}/messages"),
         Some(&alice),
         json!({"messages": [
-            {"client_id": "m1", "ciphertext": "Zmlyc3Q="},
-            {"client_id": "m2", "ciphertext": "c2Vjb25k"}
+            {"client_id": "m1", "envelopes": envelopes(&[(alice_id, "alice-device"), (bob_id, "bob-device")], "Zmlyc3Q=")},
+            {"client_id": "m2", "envelopes": envelopes(&[(alice_id, "alice-device"), (bob_id, "bob-device")], "c2Vjb25k")}
         ]}),
     );
     let (status, body) = call(&router, request).await;
@@ -256,7 +272,7 @@ async fn message_reaction_pin_flow() {
         "PATCH",
         &format!("/v1/messages/{first_id}"),
         Some(&alice),
-        json!({"ciphertext": "ZWRpdGVk"}),
+        json!({"envelopes": envelopes(&[(alice_id, "alice-device"), (bob_id, "bob-device")], "ZWRpdGVk")}),
     );
     let (status, body) = call(&router, request).await;
     assert_eq!(status, StatusCode::OK, "edit failed: {body}");
@@ -508,7 +524,7 @@ async fn ws_ticket_is_issued() {
 #[tokio::test]
 async fn new_group_members_do_not_see_old_history() {
     let (router, _dir) = test_app().await;
-    let (alice, _) = register(&router, "alice").await;
+    let (alice, alice_id) = register(&router, "alice").await;
     let (bob, bob_id) = register(&router, "bob").await;
 
     let (_, chat) = call(
@@ -529,7 +545,7 @@ async fn new_group_members_do_not_see_old_history() {
             "POST",
             &format!("/v1/chats/{chat_id}/messages"),
             Some(&alice),
-            json!({"messages": [{"client_id": "old", "ciphertext": "b2xk"}]}),
+            json!({"messages": [{"client_id": "old", "envelopes": envelopes(&[(alice_id, "alice-device")], "b2xk")}]}),
         ),
     )
     .await;
@@ -588,7 +604,7 @@ async fn new_group_members_do_not_see_old_history() {
 #[tokio::test]
 async fn new_group_members_cannot_act_on_old_messages() {
     let (router, _dir) = test_app().await;
-    let (alice, _) = register(&router, "alice").await;
+    let (alice, alice_id) = register(&router, "alice").await;
     let (bob, bob_id) = register(&router, "bob").await;
 
     let (_, chat) = call(
@@ -609,7 +625,7 @@ async fn new_group_members_cannot_act_on_old_messages() {
             "POST",
             &format!("/v1/chats/{chat_id}/messages"),
             Some(&alice),
-            json!({"messages": [{"client_id": "old", "ciphertext": "b2xk"}]}),
+            json!({"messages": [{"client_id": "old", "envelopes": envelopes(&[(alice_id, "alice-device")], "b2xk")}]}),
         ),
     )
     .await;
@@ -663,7 +679,7 @@ async fn new_group_members_cannot_act_on_old_messages() {
             "POST",
             &format!("/v1/chats/{chat_id}/messages"),
             Some(&bob),
-            json!({"messages": [{"client_id": "reply", "ciphertext": "cmVwbHk=", "reply_to": old_id}]}),
+            json!({"messages": [{"client_id": "reply", "envelopes": envelopes(&[(alice_id, "alice-device"), (bob_id, "bob-device")], "cmVwbHk="), "reply_to": old_id}]}),
         ),
     )
     .await;
@@ -696,7 +712,7 @@ async fn new_group_members_cannot_act_on_old_messages() {
             "POST",
             &format!("/v1/chats/{chat_id}/messages"),
             Some(&alice),
-            json!({"messages": [{"client_id": "new", "ciphertext": "bmV3"}]}),
+            json!({"messages": [{"client_id": "new", "envelopes": envelopes(&[(alice_id, "alice-device"), (bob_id, "bob-device")], "bmV3")}]}),
         ),
     )
     .await;
@@ -1011,20 +1027,20 @@ async fn bulk_insert_rolls_back_on_failure() {
     let messages = vec![
         NewMessageRecord {
             client_id: Some("a".to_string()),
-            ciphertext: "x".to_string(),
             content_type: "text".to_string(),
             sender_key_id: None,
             reply_to: None,
             attachment_ids: vec![],
+            envelopes: vec![],
         },
         NewMessageRecord {
             client_id: Some("b".to_string()),
-            ciphertext: "y".to_string(),
             content_type: "text".to_string(),
             sender_key_id: None,
             reply_to: None,
             // A missing file makes the bind step fail mid-batch.
             attachment_ids: vec![999_999],
+            envelopes: vec![],
         },
     ];
     assert!(
@@ -1037,7 +1053,7 @@ async fn bulk_insert_rolls_back_on_failure() {
 
     let page = state
         .store
-        .messages_page(chat_id, 10, None, None, None)
+        .messages_page(chat_id, 10, None, None, None, 0)
         .await
         .unwrap();
     assert!(
