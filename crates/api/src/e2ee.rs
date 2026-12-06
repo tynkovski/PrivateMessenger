@@ -15,6 +15,14 @@ pub struct KeyUploadRequest {
     pub signed_prekey_id: i64,
     pub signed_prekey: String,
     pub signed_prekey_signature: String,
+    /// PQXDH Kyber prekey (opaque serialized public key). Optional so older
+    /// clients that only publish EC keys keep working.
+    #[serde(default)]
+    pub kyber_prekey_id: Option<i64>,
+    #[serde(default)]
+    pub kyber_prekey: Option<String>,
+    #[serde(default)]
+    pub kyber_prekey_signature: Option<String>,
     #[serde(default)]
     pub one_time_prekeys: Vec<PreKeyDto>,
 }
@@ -28,6 +36,12 @@ pub struct DeviceKeysDto {
     pub signed_prekey_id: i64,
     pub signed_prekey: String,
     pub signed_prekey_signature: String,
+    #[serde(default)]
+    pub kyber_prekey_id: Option<i64>,
+    #[serde(default)]
+    pub kyber_prekey: Option<String>,
+    #[serde(default)]
+    pub kyber_prekey_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +53,12 @@ pub struct BundleResponse {
     pub signed_prekey_id: i64,
     pub signed_prekey: String,
     pub signed_prekey_signature: String,
+    #[serde(default)]
+    pub kyber_prekey_id: Option<i64>,
+    #[serde(default)]
+    pub kyber_prekey: Option<String>,
+    #[serde(default)]
+    pub kyber_prekey_signature: Option<String>,
     pub one_time_prekey: Option<PreKeyDto>,
 }
 

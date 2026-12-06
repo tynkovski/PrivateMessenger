@@ -7,8 +7,8 @@ fn now() -> i64 {
     messenger_domain::now_ms()
 }
 
-#[allow(clippy::too_many_arguments)]
 impl Store {
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_device_keys(
         &self,
         user_id: i64,
@@ -18,17 +18,24 @@ impl Store {
         signed_prekey_id: i64,
         signed_prekey: &str,
         signed_prekey_sig: &str,
+        kyber_prekey_id: Option<i64>,
+        kyber_prekey: Option<&str>,
+        kyber_prekey_sig: Option<&str>,
     ) -> Result<(), StoreError> {
         let sql = self.sql(
             "INSERT INTO device_keys (user_id, device_pk, identity_key, registration_id, \
-             signed_prekey_id, signed_prekey, signed_prekey_sig, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             signed_prekey_id, signed_prekey, signed_prekey_sig, \
+             kyber_prekey_id, kyber_prekey, kyber_prekey_sig, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(user_id, device_pk) DO UPDATE SET \
              identity_key = excluded.identity_key, \
              registration_id = excluded.registration_id, \
              signed_prekey_id = excluded.signed_prekey_id, \
              signed_prekey = excluded.signed_prekey, \
              signed_prekey_sig = excluded.signed_prekey_sig, \
+             kyber_prekey_id = COALESCE(excluded.kyber_prekey_id, device_keys.kyber_prekey_id), \
+             kyber_prekey = COALESCE(excluded.kyber_prekey, device_keys.kyber_prekey), \
+             kyber_prekey_sig = COALESCE(excluded.kyber_prekey_sig, device_keys.kyber_prekey_sig), \
              updated_at = excluded.updated_at",
         );
         sqlx::query(&sql)
@@ -39,6 +46,9 @@ impl Store {
             .bind(signed_prekey_id)
             .bind(signed_prekey.to_string())
             .bind(signed_prekey_sig.to_string())
+            .bind(kyber_prekey_id)
+            .bind(kyber_prekey.map(str::to_string))
+            .bind(kyber_prekey_sig.map(str::to_string))
             .bind(now())
             .execute(&self.pool)
             .await?;
@@ -75,7 +85,8 @@ impl Store {
     ) -> Result<Vec<DeviceKeysRow>, StoreError> {
         let sql = self.sql(
             "SELECT k.user_id, k.device_pk, d.device_id, k.identity_key, k.registration_id, \
-             k.signed_prekey_id, k.signed_prekey, k.signed_prekey_sig, k.updated_at \
+             k.signed_prekey_id, k.signed_prekey, k.signed_prekey_sig, \
+             k.kyber_prekey_id, k.kyber_prekey, k.kyber_prekey_sig, k.updated_at \
              FROM device_keys k JOIN devices d ON d.id = k.device_pk \
              WHERE k.user_id = ? ORDER BY k.device_pk ASC",
         );
@@ -92,7 +103,8 @@ impl Store {
     ) -> Result<Option<DeviceKeysRow>, StoreError> {
         let sql = self.sql(
             "SELECT k.user_id, k.device_pk, d.device_id, k.identity_key, k.registration_id, \
-             k.signed_prekey_id, k.signed_prekey, k.signed_prekey_sig, k.updated_at \
+             k.signed_prekey_id, k.signed_prekey, k.signed_prekey_sig, \
+             k.kyber_prekey_id, k.kyber_prekey, k.kyber_prekey_sig, k.updated_at \
              FROM device_keys k JOIN devices d ON d.id = k.device_pk \
              WHERE k.user_id = ? AND k.device_pk = ? LIMIT 1",
         );

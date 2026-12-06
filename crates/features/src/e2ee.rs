@@ -40,6 +40,20 @@ async fn require_device_access(state: &AppState, auth: &Auth, user_id: i64) -> R
     Ok(())
 }
 
+/// PQXDH Kyber public prekeys are much larger than EC keys; accept the
+/// libsignal serialized sizes (Kyber768 / Kyber1024 / ML-KEM-1024) and reject
+/// anything obviously wrong.
+fn validate_kyber_public(value: &str) -> Result<()> {
+    let bytes = messenger_crypto::decode_base64(value)
+        .map_err(|error| AppError::BadRequest(format!("kyber_prekey: {error}")))?;
+    if !(1000..=2000).contains(&bytes.len()) {
+        return Err(AppError::BadRequest(
+            "kyber_prekey has an unexpected length".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/e2ee/keys", put(put_keys))
@@ -99,6 +113,25 @@ pub async fn put_keys(
             .map_err(|error| AppError::BadRequest(format!("one_time_prekey: {error}")))?;
     }
 
+    match (
+        request.kyber_prekey.as_deref(),
+        request.kyber_prekey_id,
+        request.kyber_prekey_signature.as_deref(),
+    ) {
+        (None, None, None) => {}
+        (Some(public), Some(_id), Some(signature)) => {
+            validate_kyber_public(public)?;
+            messenger_crypto::validate_signature(signature).map_err(|error| {
+                AppError::BadRequest(format!("kyber_prekey_signature: {error}"))
+            })?;
+        }
+        _ => {
+            return Err(AppError::BadRequest(
+                "kyber prekey fields must be provided together".to_string(),
+            ));
+        }
+    }
+
     state
         .store
         .upsert_device_keys(
@@ -109,6 +142,9 @@ pub async fn put_keys(
             request.signed_prekey_id,
             &request.signed_prekey,
             &request.signed_prekey_signature,
+            request.kyber_prekey_id,
+            request.kyber_prekey.as_deref(),
+            request.kyber_prekey_signature.as_deref(),
         )
         .await?;
     let keys: Vec<(i64, String)> = request
@@ -145,6 +181,9 @@ pub async fn devices(
             signed_prekey_id: row.signed_prekey_id,
             signed_prekey: row.signed_prekey,
             signed_prekey_signature: row.signed_prekey_sig,
+            kyber_prekey_id: row.kyber_prekey_id,
+            kyber_prekey: row.kyber_prekey,
+            kyber_prekey_signature: row.kyber_prekey_sig,
         })
         .collect();
     Ok(Json(response))
@@ -194,6 +233,9 @@ pub async fn bundle(
         signed_prekey_id: keys.signed_prekey_id,
         signed_prekey: keys.signed_prekey,
         signed_prekey_signature: keys.signed_prekey_sig,
+        kyber_prekey_id: keys.kyber_prekey_id,
+        kyber_prekey: keys.kyber_prekey,
+        kyber_prekey_signature: keys.kyber_prekey_sig,
         one_time_prekey,
     }))
 }

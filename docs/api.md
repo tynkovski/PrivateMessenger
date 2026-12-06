@@ -647,12 +647,20 @@ The server relays opaque envelopes; all cryptography is client-side.
   "signed_prekey_id": 7,
   "signed_prekey": "base64 (32 bytes)",
   "signed_prekey_signature": "base64 (64 bytes)",
+  "kyber_prekey_id": 9,
+  "kyber_prekey": "base64 (1000-2000 bytes; Kyber1024 ~1569)",
+  "kyber_prekey_signature": "base64 (64 bytes)",
   "one_time_prekeys": [{"id": 1, "public_key": "base64 (32 bytes)"}]
 }
 ```
 
 Keys are bound to the device of the current session. Up to 1000 one-time
 prekeys per request; ids must be non-negative.
+
+The three `kyber_*` fields are optional and must be provided together (or
+omitted together). They carry the **PQXDH** Kyber prekey that modern libsignal
+clients require to build a `PreKeyBundle`; clients that only publish EC keys
+keep working for EC-only peers.
 
 ### GET /v1/e2ee/prekeys/count
 
@@ -671,13 +679,15 @@ devices, or those of a user you share a chat with; everyone else gets `403`.
 ```json
 [{"user_id":1,"device_id":"phone","registration_id":42,
   "identity_key":"...","signed_prekey_id":7,
-  "signed_prekey":"...","signed_prekey_signature":"..."}]
+  "signed_prekey":"...","signed_prekey_signature":"...",
+  "kyber_prekey_id":9,"kyber_prekey":"...","kyber_prekey_signature":"..."}]
 ```
 
 ### GET /v1/e2ee/bundle/{user_id}?device_id=phone
 
-Returns the bundle and **consumes** one one-time prekey (it is deleted). When
-the pool is empty, `one_time_prekey` is `null`.
+Returns the bundle (EC + Kyber prekeys) and **consumes** one one-time prekey (it
+is deleted). When the pool is empty, `one_time_prekey` is `null`. If the device
+published a Kyber prekey, `kyber_prekey`/`kyber_prekey_signature` are present.
 
 ### Sender keys (groups)
 
@@ -712,8 +722,9 @@ GET /v1/e2ee/chats/{chat_id}/sender-keys?device_id=phone
 **device** has not acked yet, ascending. Ack each via
 `POST /v1/messages/{id}/ack`; the row disappears once every active device acked.
 
-Client-side, ratchet sessions are keyed by `chat_id + peer_device`, so deleting
-one chat does not break the others.
+Client-side, ratchet sessions are keyed by the peer device (Signal sessions are
+per `(identity, device)`, not per chat), so deleting one chat does not break the
+others.
 
 ## Sealed sender
 

@@ -25,20 +25,26 @@ distribution endpoints.
 | Files | streaming upload with size limits, authorized download |
 | Avatars | gallery (≤ 20), 512×512 JPEG normalisation |
 | Realtime | WebSocket hub, chat broadcast, typing, call signalling relay |
-| E2EE | device keys, signed prekeys, one-time prekeys (popped on use), sender keys, pending queue + per-device ack |
+| E2EE | device keys, signed + PQXDH Kyber prekeys (Kyber optional), one-time prekeys (popped on use), sender keys, pending queue + per-device ack |
 | Calls | coturn REST credentials (HMAC-SHA1) |
 | Moderation | app admins, suspension, bootstrap admin |
 | Ops | SQLite + PostgreSQL migrations, TLS (self-signed generation or your certs), Docker, systemd, capability document |
 
-Not implemented yet: HTTP/3 listener, gRPC adapter, push notifications
-(FCM/APNs), and a `libsignal` dependency on the server. This opaque-server model
-needs no server-side crypto, so the `crypto` crate only validates key **shapes**
-— actual X3DH / Double Ratchet / sender keys live on clients.
+Not implemented yet: HTTP/3 listener, gRPC adapter, and push notifications
+(FCM/APNs). This opaque-server model needs no server-side crypto, so the
+`crypto` crate only validates key **shapes** — actual PQXDH / Double Ratchet /
+sender keys live on clients. A reference console client that performs real
+Signal Protocol encryption with `libsignal` lives in a **separate
+`messenger-client` repository** (not part of this backend repo); it also drives
+an end-to-end smoke test against this server.
 
 ## Requirements
 
 - Rust 1.88+ (edition 2024)
 - A C toolchain for `aws-lc-rs` and bundled SQLite (`build-essential`, `cmake`, `clang`)
+- The optional console client (separate `messenger-client` repository)
+  additionally needs `protoc` (libsignal generates protobuf bindings at build
+  time); see its README.
 
 ## Quick start (local)
 
@@ -218,13 +224,17 @@ bash scripts/smoke.sh           # real binary: HTTP, uploads, E2EE, WS, TLS
 TEST_DATABASE_URL=postgres://... cargo test -p messenger-store --test postgres
 ```
 
+The real-libsignal client e2e (`A↔B`) lives in the separate `messenger-client`
+repository: `SERVER_DIR=<this-repo> bash scripts/smoke.sh` there.
+
 ## Security status
 
 This is a backend MVP, not an audited product.
 
-- **E2EE is not implemented in this repository.** The server is an opaque relay;
-  actual encryption must be performed by a client (libsignal). Until then, the
-  server stores whatever bytes it is given.
+- **The server does not implement E2EE; it is an opaque relay.** Actual
+  encryption is performed by clients. The reference console client (a separate
+  `messenger-client` repository) uses real `libsignal` (PQXDH + Double Ratchet);
+  the server stores whatever opaque ciphertext it is given.
 - TLS is **off by default**. Run behind a TLS reverse proxy or set `TLS=true`.
   The server warns when `HOST` is not loopback and TLS is disabled. Docker
   Compose binds to `127.0.0.1` by default.
@@ -289,8 +299,8 @@ Known limitations (not yet fixed):
   and `rustsec/audit-check` (`cargo-audit`); push and password change/2FA are
   still out of scope.
 
-Do not describe this deployment as "Signal-level" until a client implements
-libsignal and the stack has been audited.
+The reference client uses `libsignal`, but do not describe this deployment as
+"Signal-level" until the full stack has been audited.
 
 ## License
 

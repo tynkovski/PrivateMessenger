@@ -436,6 +436,9 @@ pub struct DeviceKeysRow {
     pub signed_prekey_id: i64,
     pub signed_prekey: String,
     pub signed_prekey_sig: String,
+    pub kyber_prekey_id: Option<i64>,
+    pub kyber_prekey: Option<String>,
+    pub kyber_prekey_sig: Option<String>,
     pub updated_at: i64,
 }
 

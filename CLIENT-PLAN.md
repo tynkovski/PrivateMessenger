@@ -15,6 +15,11 @@ CLI. GUI (GNOME) в этот план не входит; при желании �
    есть конверт **вашего устройства**. Поэтому свои отправленные сообщения
    удобно хранить локально (оптимистично), а не ждать их из серверной истории.
 
+> Самодостаточность: точные DTO ответов, формат ошибок и WS-кадры — в
+> **Приложение A**. **Референсный клиент C1 реализован на настоящем `libsignal`**
+> (крейт `libsignal-protocol-syft`, код Signal Messenger: PQXDH + Double
+> Ratchet) — см. **Приложение B**. Для сборки нужен только `protoc`.
+
 ## 0. Границы MVP
 
 Входит:
@@ -40,8 +45,8 @@ sealed sender, GUI.
 | Интерфейс | CLI на `clap`: сабкоманды + интерактивный режим `chat <id>` и `listen` |
 | Профили | глобальный флаг `--profile NAME`; у каждого профиля свой каталог данных |
 | Транспорт | `reqwest` (REST) + `tokio-tungstenite` (WS), только rustls |
-| Крипто | `libsignal-protocol` (git, pinned rev) на C1; C0 — диагностический конверт |
-| Формат | `ciphertext` = base64; C1: `content_type="signal.v1"`, C0: `"text"` |
+| Крипто | E2EE: **настоящий `libsignal`** (`libsignal-protocol-syft`, crates.io) — PQXDH + Double Ratchet |
+| Формат | `ciphertext` — base64 сырого libsignal-сообщения (PreKey/Signal); `content_type="signal.v1"` |
 | Отправка | массив `envelopes` на каждое устройство получателя (см. §7.4) |
 | Устройства | одно на профиль; `device_id` = стабильный UUID, `device_name` = `cli` |
 | Хранилище | SQLite, один файл на профиль (история + libsignal store'ы) |
@@ -50,9 +55,9 @@ sealed sender, GUI.
 | Разделение | `client-core` (lib, без UI) + тонкий `cli` |
 | GUI | позже, поверх `client-core`; вне этого плана |
 
-Почему `libsignal`, а не своя криптография: X3DH/Double Ratchet легко
-реализовать «почти правильно» и потерять forward secrecy. Берём протокол, а не
-изобретаем его.
+Почему не своя криптография: X3DH/Double Ratchet легко реализовать «почти
+правильно» и потерять forward secrecy. Берём оригинальный Signal Protocol:
+`libsignal` (vendored Signal Messenger, PQXDH + Double Ratchet).
 
 ## 2. Архитектура
 
@@ -70,7 +75,7 @@ flowchart TD
 ## 3. Структура проекта
 
 ```
-messenger-client/                 # cargo workspace
+messenger-client/                 # отдельный репозиторий (cargo workspace)
   Cargo.toml
   crates/
     client-core/                  # UI-агностичное ядро
@@ -148,6 +153,14 @@ sudo apt install protobuf-compiler cmake clang libclang-dev
 ```
 
 Ревизию пинить — API нестабилен. Лицензия `libsignal` — AGPL-3.0, как у сервера.
+
+> **Референсный клиент (C1) реализован** в **отдельном репозитории**
+> `messenger-client` (workspace: `client-core` + `cli`). E2EE — на
+> **`libsignal`** (`libsignal-protocol-syft`, PQXDH + Double Ratchet); stores —
+> JSON-файлы `signal_*.json` (`0600`). HTTP — `hyper`/`hyper-util` (пока только
+> `http://`), история — JSONL. Сборка крипты требует `protoc` (см. §4).
+> Сквозной тест (два профиля, реальное шифрование, ratchet, оба направления):
+> `SERVER_DIR=<сервер> bash scripts/smoke.sh` в репозитории клиента.
 
 ## 5. Локальная схема SQLite
 
@@ -306,7 +319,7 @@ cargo run -p cli -- register alice
 1. `GET /v1/e2ee/devices/{bob_id}` → список устройств с `device_id` и ключами.
 2. На каждое устройство: `GET /v1/e2ee/bundle/{bob_id}?device_id=<peer_device>`
    → bundle (identity/signed prekey) + возможно один one-time prekey.
-3. Зашифровать под каждое устройство (C1: `libsignal`; C0: `base64(utf8)`),
+3. Зашифровать под каждое устройство (референс: Olm/`vodozemac`; альтернатива: `libsignal`),
    получить `ciphertext` на устройство.
 4. `POST /v1/chats/{chat_id}/messages`:
 
@@ -357,8 +370,9 @@ cargo run -p cli -- register alice
 
 ### 7.6 Safety number
 
-Считать из identity keys (libsignal `Fingerprint`), печатать блоками цифр.
-Серверу не доверяем — сравнение вне сервера. Identity key собеседника доступен
+В референсе `verify` печатает SHA-256 фингерпринт опубликованного identity key
+(сравнение — вне сервера); Signal-style safety number (`libsignal Fingerprint`) —
+при переходе на libsignal. Identity key собеседника доступен
 только после общего чата (см. 7.3).
 
 ### 7.7 Токены (важно)
@@ -421,7 +435,7 @@ Access token обновляется на `401` автоматически (кр�
 | Этап | Содержание | Приёмка | Дни |
 |---|---|---|---|
 | C0 | workspace, профили, config, auth, `api.rs`, `keys publish` (диагностич.), `new`, `chats`, `send` (base64), `listen`/`chat`, `pending`+`ack`, история локально | два профиля обмениваются текстом через локальный сервер; шифрования нет | 3–5 |
-| C1 | `libsignal`: stores, ключи, bundle, X3DH, encrypt/decrypt 1:1, `verify` | A→B и B→A реально зашифрованы; на сервере только base64 | 7–10 |
+| C1 | E2EE на **`libsignal`** (PQXDH + Double Ratchet): stores, ключи (EC + Kyber), bundle, encrypt/decrypt 1:1, `verify` (safety number) — **реализовано** | A→B и B→A реально зашифрованы; на сервере только шифртекст | 7–10 |
 | C2 | single-flight refresh, keepalive `ping`, reconnect, дедуп, бэкфилл истории, safety numbers, self-sync (опц.) | перезапуск не теряет сессию/сообщения | 3–5 |
 | C3 | вложения, группы/sender keys, мультиустройство, sealed sender | — | отдельно |
 | GUI | GNOME (GTK4/libadwaita) поверх `client-core` | — | вне этого плана |
@@ -527,8 +541,8 @@ cargo run -p cli -- --profile alice chat <chat_id>
 - [ ] `listen`/`chat`: тикет, WS, `ping`, reconnect, `pending` + `ack`
 - [ ] локальная история (дешифровка + хранение)
 - [ ] single-flight refresh (без срабатывания reuse-детекции)
-- [ ] (C1) X3DH-сессия и реальное шифрование/дешифрование
-- [ ] (C1) safety number (`verify`)
+- [x] (C1) X3DH/PQXDH-сессия и реальное шифрование/дешифрование (`libsignal`)
+- [x] (C1) safety number (`verify`)
 - [ ] integration-тест «два профиля, два сообщения»
 
 ### Позже (вне MVP)
@@ -538,3 +552,172 @@ cargo run -p cli -- --profile alice chat <chat_id>
 - [ ] группы и sender keys, вложения, звонки
 - [ ] sealed sender (клиентский seal + проверка sender-certificate)
 - [ ] GUI (GNOME, GTK4 + libadwaita) поверх `client-core`
+
+## Приложение A. Точный wire-протокол (для C0 и каркаса)
+
+> Всё ниже — то, что нужно реализовать, не открывая сервер. Базовый URL —
+> `server_url` из профиля. Все тела — JSON, время — Unix-миллисекунды (`i64`).
+
+### A.1 Аутентификация и ошибки
+
+- Заголовок защищённых запросов: `Authorization: Bearer <access_token>`.
+- Публичные (без токена): `POST /v1/auth/register`, `POST /v1/auth/login`,
+  `POST /v1/auth/refresh`, `GET /health`, `GET /.well-known/messenger`,
+  `GET /v1/ws?ticket=...`.
+- Ошибка (любой не-2xx): `{"error":{"code":"...","message":"..."}}`.
+  `code` ∈ `bad_request | unauthorized | forbidden | not_found | conflict |
+  payload_too_large | too_many_requests | unavailable | internal_error`.
+- `401` → обновить access через refresh (single-flight) и повторить **один** раз;
+  `401` от самого `/refresh` = сессия мертва → `login`.
+- `429` → backoff (экспоненциальный с jitter).
+
+### A.2 Auth DTO
+
+- `POST /v1/auth/register` `{ "username", "password", "device_id"?, "device_name"?, "display_name"? }` → `200 AuthResponse`.
+- `POST /v1/auth/login` `{ "username", "password", "device_id"?, "device_name"? }` → `AuthResponse`.
+- `POST /v1/auth/refresh` `{ "refresh_token": "..." }` → `AuthResponse`.
+- `POST /v1/auth/logout` (auth) → `204`.
+
+```json
+{
+  "access_token": "...", "refresh_token": "...", "token_type": "Bearer",
+  "expires_in": 3600, "device_id": "cli-device",
+  "user": {
+    "id": 1, "username": "alice", "display_name": "alice",
+    "bio": null, "avatar_id": null, "online": true, "last_seen": null,
+    "created_at": 0, "blocked": false, "is_admin": false, "suspended_until": null,
+    "privacy": {"avatar": true, "bio": true, "presence": true,
+                "last_seen": true, "read_receipts": true, "search": true},
+    "device_id": "cli-device"
+  }
+}
+```
+
+`GET /v1/users/me` (auth) → тот же объект, что `user` выше.
+
+### A.3 Пользователи и чаты
+
+- `GET /v1/users/search?q=bob&limit=20` (auth) → `[UserDto]`:
+  `{id, username, display_name, bio?, avatar_id?, online?, last_seen?, created_at, blocked}`.
+- `GET /v1/chats?limit=&before_ts=&before_id=` (auth) → `[ChatDto]`.
+- `POST /v1/chats` (auth) `{ "kind": "direct", "member_ids": [2] }` → `201 ChatDetailDto`.
+
+`ChatDetailDto` — это **flatten** `ChatDto` + `members`, т.е. `chat_id = body.id`
+(без вложенности `chat`):
+
+```json
+{
+  "id": 7, "kind": "direct", "title": "", "avatar_id": null, "owner_id": 1,
+  "username": null, "comments_enabled": false, "created_at": 0, "updated_at": 0,
+  "role": "owner", "member_count": 2, "last_message": null,
+  "members": [ {"user_id": 1, "username": "alice", "display_name": "alice",
+                "avatar_id": null, "role": "owner", "joined_at": 0,
+                "online": true, "muted": false, "muted_until": null} ]
+}
+```
+
+`kind`/`role` — строки в нижнем регистре: `direct|group|channel`,
+`member|moderator|admin|owner`.
+
+### A.4 Сообщения
+
+- `GET /v1/chats/{id}/messages?limit=50&before=&after=` (auth, member) → `MessagesResponse`.
+- `POST /v1/chats/{id}/messages` (auth, member):
+
+```json
+{ "messages": [ { "client_id": "<uuid>", "content_type": "text",
+  "envelopes": [ {"recipient_user_id": 2, "device_id": "bob-device", "ciphertext": "<base64>"} ] } ] }
+```
+
+- `POST /v1/messages/{id}/ack` (auth) → `204`.
+- `MessagesResponse`: `{ "messages": [MessageDto], "has_more": true|false }`.
+
+```json
+{
+  "id": 42, "chat_id": 7, "sender_id": 1, "client_id": "<uuid>",
+  "ciphertext": "<base64>", "content_type": "text", "sender_key_id": null,
+  "reply_to": null, "comment_on": null, "comment_count": 0,
+  "attachments": [], "reactions": [],
+  "created_at": 1730000000000, "edited_at": null, "deleted_at": null,
+  "pinned_at": null, "pinned_by": null
+}
+```
+
+`reactions` — `[{"emoji":"❤","users":[1,2]}]`; `attachments` — `[FileDto]` (в MVP
+можно игнорировать). `ciphertext` в ответе — конверт **вашего** устройства.
+
+### A.5 E2EE / ключи
+
+- `PUT /v1/e2ee/keys` (auth) — тело как в §7.2 → `204`.
+- `GET /v1/e2ee/devices/{user_id}` (auth; self или общий чат) → `[DeviceKeysDto]`:
+  `{user_id, device_id, registration_id, identity_key, signed_prekey_id, signed_prekey, signed_prekey_signature}`.
+- `GET /v1/e2ee/bundle/{user_id}?device_id=<d>` (auth; self или общий чат) →
+  `BundleResponse` (те же поля + `one_time_prekey: {"id","public_key"} | null`).
+  Каждый успешный вызов расходует один one-time prekey получателя.
+- `GET /v1/e2ee/prekeys/count` (auth) → `{"device_id":"...","count":123}`.
+- `GET /v1/e2ee/pending?limit=100` (auth) → `MessagesResponse` (недоставленное вашему устройству).
+
+### A.6 WebSocket
+
+- `POST /v1/ws/ticket` (auth) → `{"ticket":"...","expires_in":60}` (одноразовый).
+- `GET /v1/ws?ticket=<ticket>` — upgrade. `?token=` в URL **не принимается**;
+  вместо тикета можно передать `Authorization: Bearer`.
+- Исходящие кадры: `{"type":"ping"}` (чаще idle-timeout, по умолчанию 120 с);
+  опционально `{"type":"subscribe","chat_ids":[1,2]}` и
+  `{"type":"typing","chat_id":7}`.
+- Входящие кадры (нужные в MVP):
+  - `{"type":"message.new","message": MessageDto}`
+  - `{"type":"message.edited","message": MessageDto}`
+  - `{"type":"message.deleted","chat_id":7,"message_id":42}`
+  - `{"type":"pong","t":1730000000000}`
+  - `{"type":"error","code":"...","message":"..."}`
+  - `{"type":"typing","chat_id":7,"user_id":2}`
+  - `{"type":"subscribed","chat_ids":[1,2]}`
+
+Остальные `type` (`guild.*`, `voice.*`, `sealed.*`, `reaction.*`, `chat.*`) можно
+логировать и игнорировать. Ограничения: одно соединение на пользователя в идеале,
+лимит частоты кадров, ограниченная очередь (медленный читатель отключается).
+
+### A.7 Режим C0 (без E2EE) — точный контракт
+
+- Включается сборкой без feature `e2ee` **или** явным флагом `--insecure`.
+- Отправка: `ciphertext = base64_standard(utf8(text))`, `content_type = "text"`.
+- Приём: `base64_decode(ciphertext)` → utf8 → печать; иначе `[unsupported]`.
+- Envelopes: по одному на каждое устройство получателя (в C0 контент одинаковый).
+- Если бинарь собран с `e2ee`, безопасный режим по умолчанию: слать только
+  `signal.v1`; `--insecure` — только с явным подтверждением.
+- C0 не даёт секретности: сервер и сеть видят плейнтекст.
+
+## Приложение B. C1 на `libsignal` (реализовано) — детали
+
+> C1 **уже реализован** на настоящем `libsignal`; этот раздел фиксирует, как
+> это устроено (пригодится при переносе на GUI/другую платформу).
+
+Крейт — `libsignal-protocol-syft` (Cargo: `libsignal-protocol-syft =
+"0.85.3-beta.5"`; модуль `libsignal_protocol_syft`). Это vendored-код Signal
+Messenger, поэтому **PQXDH (Kyber1024) обязателен** в `PreKeyBundle`.
+
+- Сборка требует только `protoc` (prost генерирует protobuf в build.rs);
+  `cmake`/`clang` не нужны. Укажите `PROTOC=/path/to/protoc`.
+- Сигнатуры, которые реально используются: `process_prekey_bundle`,
+  `message_encrypt`, `message_decrypt`; trait-хранилища `IdentityKeyStore`,
+  `PreKeyStore`, `SignedPreKeyStore`, `KyberPreKeyStore`, `SessionStore`.
+- Схема адреса: `(peer_user_id, DeviceId::new(1))` — сессии Signal живут на
+  пару `(identity, device)`, **не** на чат; несколько чатов с одним пиром делят
+  сессию.
+- Генерация: identity keypair, `registration_id` (`u32`), signed prekey
+  (Curve25519) + подпись над 33-байтным `serialize()`, Kyber-1024 prekey +
+  подпись, N one-time prekeys → `PUT /v1/e2ee/keys`.
+- На сервер публичные ключи уходят в сыром виде: prekey — 32 байта
+  (`public_key_bytes()`), identity — 33 байта; Kyber — ~1569 байт.
+- Установка сессии: `bundle` → `PreKeyBundle::new(...)` →
+  `process_prekey_bundle` → encrypt. Приём `PreKeySignalMessage` создаёт сессию
+  автоматически.
+- Safety number: `Fingerprint::new(1, 5200, ...)` по обоим identity keys,
+  печать 60 цифр (`display_string`).
+- Хранилища — JSON-файлы `signal_*.json`; для 1:1 `SenderKeyStore` не нужен.
+
+**Как отдавать нейросети:** рабочий референс лежит в отдельном репозитории
+`messenger-client` (`client-core/src/{store.rs,crypto.rs,client.rs}`) — это
+источник истины по API `libsignal`. Приложение A закрывает контракт сервера;
+`docs/api.md` — точные поля.
