@@ -6,7 +6,7 @@ use crate::error::{AppError, Result};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use messenger_api::{
     BlockedUserDto, MeDto, MyDeviceDto, PrivacyRequest, SearchQuery, UpdateMeRequest, UserDto,
@@ -23,6 +23,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/users/me", get(me).patch(update_me).delete(delete_me))
         .route("/v1/users/me/privacy", put(update_privacy))
         .route("/v1/me/devices", get(my_devices))
+        .route("/v1/me/devices/{device_id}", delete(delete_device))
         .route("/v1/users/search", get(search))
         .route("/v1/users/blocks", get(list_blocks))
         .route("/v1/users/{id}", get(get_user))
@@ -70,6 +71,38 @@ pub async fn my_devices(
         })
         .collect();
     Ok(Json(devices))
+}
+
+/// Removes one of the caller's non-current devices and all of its session/key
+/// material (keys, prekeys, sender keys, acks, envelopes, sealed messages).
+/// To end the current device, use logout instead.
+pub async fn delete_device(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(device_id): Path<String>,
+) -> Result<StatusCode> {
+    state.check_rate(
+        &format!("e2ee:write:{}", auth.user.id),
+        state.settings.rate_e2ee_per_min,
+        Duration::from_secs(60),
+    )?;
+    let device_pk = state
+        .store
+        .device_pk(auth.user.id, &device_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    if device_pk == auth.device_pk {
+        return Err(AppError::BadRequest(
+            "cannot delete the current device; log out instead".to_string(),
+        ));
+    }
+    if !state.store.delete_device(auth.user.id, device_pk).await? {
+        return Err(AppError::NotFound("device not found".to_string()));
+    }
+    state
+        .hub
+        .close_device(auth.user.id, device_pk, 1000, "device removed");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn update_me(

@@ -1219,3 +1219,61 @@ async fn my_devices_lists_all_devices_and_flags_current() {
         .clone();
     assert_eq!(tablet_entry["current"], true);
 }
+
+#[tokio::test]
+async fn prekey_count_tracks_remaining_one_time_prekeys() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "PUT",
+            "/v1/e2ee/keys",
+            Some(&alice),
+            json!({
+                "identity_key": base64_of(33, 3),
+                "registration_id": 1,
+                "signed_prekey_id": 2,
+                "signed_prekey": base64_of(32, 1),
+                "signed_prekey_signature": base64_of(64, 2),
+                "one_time_prekeys": [
+                    {"id": 1, "public_key": base64_of(32, 1)},
+                    {"id": 2, "public_key": base64_of(32, 2)},
+                    {"id": 3, "public_key": base64_of(32, 3)},
+                ],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "publish keys: {body}");
+
+    let (status, body) = call(
+        &router,
+        bearer("GET", "/v1/e2ee/prekeys/count".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "count: {body}");
+    assert_eq!(body["count"], 3);
+    assert_eq!(body["device_id"], "alice-device");
+
+    // Consuming a bundle spends one one-time prekey.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/e2ee/bundle/{alice_id}?device_id=alice-device"),
+            Some(&alice),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, body) = call(
+        &router,
+        bearer("GET", "/v1/e2ee/prekeys/count".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(body["count"], 2);
+}

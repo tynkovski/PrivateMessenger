@@ -233,3 +233,138 @@ async fn envelopes_are_delivered_to_each_device_independently() {
     .await;
     assert_eq!(tablet_pending["messages"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn chunked_envelopes_append_to_the_same_message() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_bob_phone, bob_id) = register(&router, "bob").await;
+    let (bob_tablet, _) = login(&router, "bob", "bob-tablet").await;
+    let chat_id = direct_chat(&router, &alice, bob_id).await;
+    let uri = format!("/v1/chats/{chat_id}/messages");
+
+    // First chunk addresses only the phone.
+    let (status, first) = call(
+        &router,
+        json_request(
+            "POST",
+            &uri,
+            Some(&alice),
+            json!({"messages": [{
+                "client_id": "grp",
+                "envelopes": [
+                    {"recipient_user_id": bob_id, "device_id": "bob-device", "ciphertext": "cGhvbmU="}
+                ]
+            }]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "chunk 1: {first}");
+    let message_id = first["messages"][0]["id"].as_i64().unwrap();
+
+    // Second chunk reuses the client_id and appends the tablet.
+    let (status, second) = call(
+        &router,
+        json_request(
+            "POST",
+            &uri,
+            Some(&alice),
+            json!({"messages": [{
+                "client_id": "grp",
+                "envelopes": [
+                    {"recipient_user_id": bob_id, "device_id": "bob-tablet", "ciphertext": "dGFibGV0"}
+                ]
+            }]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "chunk 2: {second}");
+    assert_eq!(second["messages"][0]["id"], message_id);
+
+    let (_, tablet) = call(
+        &router,
+        json_request("GET", &uri, Some(&bob_tablet), Value::Null),
+    )
+    .await;
+    let messages = tablet["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["ciphertext"], "dGFibGV0");
+
+    // A retried chunk is idempotent and does not duplicate the message.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &uri,
+            Some(&alice),
+            json!({"messages": [{
+                "client_id": "grp",
+                "envelopes": [
+                    {"recipient_user_id": bob_id, "device_id": "bob-tablet", "ciphertext": "dGFibGV0"}
+                ]
+            }]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, tablet) = call(
+        &router,
+        json_request("GET", &uri, Some(&bob_tablet), Value::Null),
+    )
+    .await;
+    assert_eq!(tablet["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_device_removes_it_and_revokes_its_session() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (tablet, _) = login(&router, "alice", "alice-tablet").await;
+
+    let (_, devices) = call(
+        &router,
+        json_request("GET", "/v1/me/devices", Some(&alice), Value::Null),
+    )
+    .await;
+    assert_eq!(devices.as_array().unwrap().len(), 2);
+
+    // The current device cannot be deleted.
+    let (status, _) = call(
+        &router,
+        bearer("DELETE", "/v1/me/devices/alice-device".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &router,
+        bearer("DELETE", "/v1/me/devices/alice-tablet".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, devices) = call(
+        &router,
+        json_request("GET", "/v1/me/devices", Some(&alice), Value::Null),
+    )
+    .await;
+    let devices = devices.as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], "alice-device");
+
+    // The removed device's session no longer authenticates.
+    let (status, _) = call(
+        &router,
+        json_request("GET", "/v1/users/me", Some(&tablet), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Unknown device is a 404.
+    let (status, _) = call(
+        &router,
+        bearer("DELETE", "/v1/me/devices/ghost".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -261,30 +261,36 @@ pub async fn send(
     }
     let messages = render_messages(&state, rows, auth.device_pk).await?;
 
-    // Every message is pushed per addressed device with that device's own
-    // envelope; the originating device already has it from the HTTP response.
+    // Only devices that received a new envelope in this call are pushed. A
+    // chunked group delivery (same client_id) or a retried request therefore
+    // never re-broadcasts to devices that already have the message.
     let by_id: HashMap<i64, MessageDto> = messages
         .iter()
         .cloned()
         .map(|message| (message.id, message))
         .collect();
     for (outcome, prepared_message) in outcomes.iter().zip(prepared.iter()) {
-        if !outcome.created {
-            continue;
-        }
         let Some(base) = by_id.get(&outcome.id) else {
             continue;
         };
-        for envelope in &prepared_message.envelopes {
-            if envelope.recipient_device_pk == auth.device_pk {
+        for (recipient_user_id, device_pk) in &outcome.new_envelopes {
+            if *device_pk == auth.device_pk {
                 continue;
             }
+            let Some(ciphertext) = prepared_message
+                .envelopes
+                .iter()
+                .find(|envelope| envelope.recipient_device_pk == *device_pk)
+                .map(|envelope| envelope.ciphertext.clone())
+            else {
+                continue;
+            };
             let mut dto = base.clone();
-            dto.ciphertext = envelope.ciphertext.clone();
+            dto.ciphertext = ciphertext;
             events::broadcast_user_device(
                 &state,
-                envelope.recipient_user_id,
-                envelope.recipient_device_pk,
+                *recipient_user_id,
+                *device_pk,
                 events::message_new_single(&dto),
             );
         }

@@ -44,6 +44,39 @@ pub async fn run_gc() -> Result<()> {
         "file garbage collection complete"
     );
     println!("removed {removed} orphaned file(s)");
+
+    // Retention purge for sealed messages and the envelopes of long-deleted
+    // messages. TTLs of 0 disable a category.
+    let now = messenger_domain::now_ms();
+    let sealed_ttl = env_secs("SEALED_MESSAGE_RETENTION_SECONDS", 7 * 24 * 3600);
+    if sealed_ttl > 0 {
+        match store.purge_sealed_messages(now - sealed_ttl * 1000).await {
+            Ok(removed) if removed > 0 => tracing::info!(removed, "purged sealed messages"),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "sealed message purge failed"),
+        }
+    }
+    let deleted_ttl = env_secs("DELETED_MESSAGE_RETENTION_SECONDS", 30 * 24 * 3600);
+    if deleted_ttl > 0 {
+        match store
+            .purge_envelopes_for_deleted_messages(now - deleted_ttl * 1000)
+            .await
+        {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(removed, "purged envelopes of deleted messages")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "envelope purge failed"),
+        }
+    }
+
     store.close().await;
     Ok(())
+}
+
+fn env_secs(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
 }

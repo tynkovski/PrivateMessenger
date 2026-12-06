@@ -134,6 +134,21 @@ impl Store {
         Ok(prekey)
     }
 
+    /// Number of unused one-time prekeys this device still has.
+    pub async fn one_time_prekey_count(
+        &self,
+        user_id: i64,
+        device_pk: i64,
+    ) -> Result<i64, StoreError> {
+        let sql =
+            self.sql("SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ? AND device_pk = ?");
+        Ok(sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(user_id)
+            .bind(device_pk)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     pub async fn put_sender_keys(
         &self,
         chat_id: i64,

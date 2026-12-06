@@ -94,7 +94,11 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
             let outcome = match inserted {
-                Some(id) => InsertOutcome { id, created: true },
+                Some(id) => InsertOutcome {
+                    id,
+                    created: true,
+                    new_envelopes: Vec::new(),
+                },
                 None => {
                     let existing = sqlx::query_scalar::<sqlx::Any, i64>(&select_sql)
                         .bind(message.recipient_device_pk)
@@ -106,7 +110,11 @@ impl Store {
                             "sealed message conflict without an existing row".into(),
                         )
                     })?;
-                    InsertOutcome { id, created: false }
+                    InsertOutcome {
+                        id,
+                        created: false,
+                        new_envelopes: Vec::new(),
+                    }
                 }
             };
             outcomes.push(outcome);
@@ -164,5 +172,20 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         Ok(found.is_some())
+    }
+
+    /// Deletes sealed messages that were delivered or created before the
+    /// cutoff. Returns the number of rows removed.
+    pub async fn purge_sealed_messages(&self, cutoff_ms: i64) -> Result<u64, StoreError> {
+        let sql = self.sql(
+            "DELETE FROM sealed_messages \
+             WHERE (delivered_at IS NOT NULL AND delivered_at < ?) OR created_at < ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(cutoff_ms)
+            .bind(cutoff_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
     }
 }

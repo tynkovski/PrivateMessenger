@@ -158,6 +158,35 @@ impl Hub {
         !empty
     }
 
+    /// Closes and drops every connection belonging to a specific device
+    /// (used when the device is removed).
+    pub fn close_device(&self, user_id: i64, device_pk: i64, code: u16, reason: &str) {
+        let empty = match self.inner.get_mut(&user_id) {
+            Some(mut connections) => {
+                let mut closing = Vec::new();
+                connections.retain(|connection| {
+                    if connection.device_pk == device_pk {
+                        closing.push(connection.tx.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for tx in closing {
+                    let _ = tx.try_send(Outgoing::Close {
+                        code,
+                        reason: reason.to_string(),
+                    });
+                }
+                connections.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.inner.remove(&user_id);
+        }
+    }
+
     /// Closes and drops every connection belonging to a session.
     pub fn close_session(&self, session_id: i64, code: u16, reason: &str) {
         let users: Vec<i64> = self.inner.iter().map(|entry| *entry.key()).collect();

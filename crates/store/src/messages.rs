@@ -5,10 +5,14 @@ use crate::{Store, StoreError, placeholders};
 use std::collections::HashMap;
 
 /// Result of an idempotent message insert.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct InsertOutcome {
     pub id: i64,
     pub created: bool,
+    /// Envelopes newly added by this call. A retried/chunked request only adds
+    /// the devices that were not already addressed, so callers broadcast just
+    /// these and avoid duplicate pushes.
+    pub new_envelopes: Vec<(i64, i64)>,
 }
 
 /// One ciphertext addressed to a single recipient device.
@@ -48,8 +52,8 @@ impl Store {
              sender_key_id, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
         );
-        let select_sql =
-            self.sql("SELECT id FROM messages WHERE chat_id = ? AND client_id = ? LIMIT 1");
+        let select_sql = self
+            .sql("SELECT id, sender_id FROM messages WHERE chat_id = ? AND client_id = ? LIMIT 1");
         let bind_sql = self.sql(
             "UPDATE files SET chat_id = ?, kind = 'attachment' \
              WHERE id = ? AND owner_id = ? AND (chat_id IS NULL OR chat_id = ?)",
@@ -58,11 +62,13 @@ impl Store {
             "INSERT INTO message_attachments (message_id, file_id, position) VALUES (?, ?, ?) \
              ON CONFLICT(message_id, file_id) DO NOTHING",
         );
+        // Only newly-added devices are reported back, so chunked retries do not
+        // re-broadcast to devices that already have the envelope.
         let env_insert_sql = self.sql(
             "INSERT INTO message_envelopes (message_id, recipient_user_id, recipient_device_pk, \
              ciphertext) VALUES (?, ?, ?, ?) \
-             ON CONFLICT(message_id, recipient_device_pk) DO UPDATE SET \
-             recipient_user_id = excluded.recipient_user_id, ciphertext = excluded.ciphertext",
+             ON CONFLICT(message_id, recipient_device_pk) DO NOTHING \
+             RETURNING recipient_device_pk",
         );
         let touch_sql = self.sql("UPDATE chats SET updated_at = ? WHERE id = ?");
 
@@ -82,21 +88,29 @@ impl Store {
                 .bind(created_at)
                 .fetch_optional(&mut *tx)
                 .await?;
-            let outcome = match inserted {
-                Some(id) => InsertOutcome { id, created: true },
+            let (message_id, created) = match inserted {
+                Some(id) => (id, true),
                 None => {
                     let client_id = message.client_id.as_ref().ok_or_else(|| {
                         StoreError::Invalid("message insert returned no id".into())
                     })?;
-                    let existing = sqlx::query_scalar::<sqlx::Any, i64>(&select_sql)
+                    let existing = sqlx::query_as::<sqlx::Any, (i64, i64)>(&select_sql)
                         .bind(chat_id)
                         .bind(client_id.clone())
                         .fetch_optional(&mut *tx)
                         .await?;
-                    let id = existing.ok_or_else(|| {
+                    let (id, existing_sender) = existing.ok_or_else(|| {
                         StoreError::Invalid("message conflict without an existing row".into())
                     })?;
-                    InsertOutcome { id, created: false }
+                    // A repeated POST appends envelopes to the same logical
+                    // message, but only for the original sender: reusing another
+                    // user's client_id must not let you attach to their message.
+                    if existing_sender != sender_id {
+                        return Err(StoreError::Conflict(
+                            "client_id is already used by another sender in this chat".into(),
+                        ));
+                    }
+                    (id, false)
                 }
             };
             for (position, file_id) in message.attachment_ids.iter().enumerate() {
@@ -113,27 +127,36 @@ impl Store {
                     ));
                 }
                 sqlx::query(&attach_sql)
-                    .bind(outcome.id)
+                    .bind(message_id)
                     .bind(*file_id)
                     .bind(position as i64)
                     .execute(&mut *tx)
                     .await?;
             }
-            if outcome.created {
-                for envelope in &message.envelopes {
-                    sqlx::query(&env_insert_sql)
-                        .bind(outcome.id)
-                        .bind(envelope.recipient_user_id)
-                        .bind(envelope.recipient_device_pk)
-                        .bind(envelope.ciphertext.clone())
-                        .execute(&mut *tx)
-                        .await?;
+            // Insert envelopes for both new and existing messages, so a client
+            // can deliver a large group in chunks (same client_id). Only the
+            // devices that did not already have the envelope are reported.
+            let mut new_envelopes = Vec::with_capacity(message.envelopes.len());
+            for envelope in &message.envelopes {
+                let inserted_pk = sqlx::query_scalar::<sqlx::Any, i64>(&env_insert_sql)
+                    .bind(message_id)
+                    .bind(envelope.recipient_user_id)
+                    .bind(envelope.recipient_device_pk)
+                    .bind(envelope.ciphertext.clone())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if inserted_pk.is_some() {
+                    new_envelopes.push((envelope.recipient_user_id, envelope.recipient_device_pk));
                 }
             }
-            if outcome.created {
+            if created {
                 touched = true;
             }
-            outcomes.push(outcome);
+            outcomes.push(InsertOutcome {
+                id: message_id,
+                created,
+                new_envelopes,
+            });
         }
         if touched {
             sqlx::query(&touch_sql)
@@ -366,6 +389,23 @@ impl Store {
         sqlx::query(&clear).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Removes envelope copies of messages that were soft-deleted before the
+    /// cutoff, so tombstones do not accumulate forever. Returns the row count.
+    pub async fn purge_envelopes_for_deleted_messages(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let sql = self.sql(
+            "DELETE FROM message_envelopes WHERE message_id IN ( \
+             SELECT id FROM messages WHERE deleted_at IS NOT NULL AND deleted_at < ?)",
+        );
+        let result = sqlx::query(&sql)
+            .bind(cutoff_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
     }
 
     pub async fn set_pinned(&self, id: i64, pinned_by: Option<i64>) -> Result<(), StoreError> {

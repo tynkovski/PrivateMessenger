@@ -145,6 +145,13 @@ envelopes. Use this roster to fan out self-envelopes to your own other devices
 when sending from one device (multi-device sync). To address other users, use
 `GET /v1/e2ee/devices/{user_id}`.
 
+### DELETE /v1/me/devices/{device_id}
+
+Removes one of your **non-current** devices and all of its material (sessions,
+E2EE keys, prekeys, sender keys, acks, envelope copies and sealed messages).
+Returns `204`; `400` for the current device (use logout instead), `404` if the
+device is unknown.
+
 ### PATCH /v1/users/me
 
 ```json
@@ -307,7 +314,9 @@ device pair) and sends `envelopes`:
 - `MessageDto.ciphertext` in every response is the ciphertext for the calling
   device.
 - `(chat_id, client_id)` is unique: retries return the existing message and do
-  not broadcast twice.
+  not broadcast twice. Repeating the POST with the same `client_id` **appends**
+  envelopes to the same message, so a large group can be delivered in chunks
+  (up to 1000 envelopes per request); only newly added devices are pushed.
 - `reply_to` must point to a live message in the same chat that you can see
   (not older than your group join time).
 - Attachments must be your own uploads; a file can be bound to one chat only.
@@ -410,6 +419,15 @@ The server relays opaque envelopes; all cryptography is client-side.
 
 Keys are bound to the device of the current session. Up to 1000 one-time
 prekeys per request; ids must be non-negative.
+
+### GET /v1/e2ee/prekeys/count
+
+Remaining one-time prekeys for the calling device, so clients know when to top
+up with `PUT /v1/e2ee/keys`:
+
+```json
+{"device_id":"phone","count":42}
+```
 
 ### GET /v1/e2ee/devices/{user_id}
 
@@ -682,6 +700,8 @@ On graceful shutdown the server closes connections with code `1001`.
 | `SEALED_SENDER_CERT_TTL_SECONDS` | 86 400 (1 day) |
 | `SEALED_SERVER_CERT_TTL_SECONDS` | 31 536 000 (365 days) |
 | `RATE_LIMIT_SEALED_PER_MIN` | 120 |
+| `SEALED_MESSAGE_RETENTION_SECONDS` | 604 800 (7 days; 0 disables) |
+| `DELETED_MESSAGE_RETENTION_SECONDS` | 2 592 000 (30 days; 0 disables) |
 
 Rate limits: per-IP global (`RATE_LIMIT_IP_PER_MIN`), per-IP auth
 (`RATE_LIMIT_AUTH_PER_5MIN`), per-user writes (`RATE_LIMIT_WRITE_PER_MIN`),
@@ -693,6 +713,10 @@ per-user uploads (`RATE_LIMIT_UPLOAD_PER_HOUR`), E2EE lookups
 (`RATE_LIMIT_AVATAR_PER_HOUR`), and anonymous sealed sends per client IP
 (`RATE_LIMIT_SEALED_PER_MIN`). WebSocket tickets live
 `WS_TICKET_TTL_SECONDS` seconds.
+
+The server purges delivered/expired sealed messages and the envelope copies of
+long-deleted messages once an hour (and on `messenger gc`); set the retention
+variables to `0` to disable either category.
 
 `SECRET_KEY` must be at least 32 bytes; the server refuses to start otherwise.
 It also seeds the sealed-sender Ed25519 root/signer keys, so treat rotating it

@@ -70,6 +70,59 @@ impl Store {
             .await?)
     }
 
+    /// Hard-deletes one of a user's devices and every record tied to it:
+    /// sessions, E2EE keys, prekeys, sender-key distributions, per-device acks,
+    /// envelope copies and sealed messages. Returns `false` if the device does
+    /// not belong to the user.
+    pub async fn delete_device(&self, user_id: i64, device_pk: i64) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let owned = self.sql("SELECT 1 FROM devices WHERE id = ? AND user_id = ? LIMIT 1");
+        let found = sqlx::query_scalar::<sqlx::Any, i64>(&owned)
+            .bind(device_pk)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if found.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        for statement in [
+            "DELETE FROM message_acks WHERE device_pk = ?",
+            "DELETE FROM one_time_prekeys WHERE device_pk = ?",
+            "DELETE FROM device_keys WHERE device_pk = ?",
+            "DELETE FROM message_envelopes WHERE recipient_device_pk = ?",
+            "DELETE FROM sealed_messages WHERE recipient_device_pk = ?",
+        ] {
+            sqlx::query(&self.sql(statement))
+                .bind(device_pk)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let sender_keys = self.sql(
+            "DELETE FROM sender_key_distributions \
+             WHERE sender_device_pk = ? OR recipient_device_pk = ?",
+        );
+        sqlx::query(&sender_keys)
+            .bind(device_pk)
+            .bind(device_pk)
+            .execute(&mut *tx)
+            .await?;
+        let sessions = self.sql("DELETE FROM sessions WHERE device_pk = ? AND user_id = ?");
+        sqlx::query(&sessions)
+            .bind(device_pk)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        let devices = self.sql("DELETE FROM devices WHERE id = ? AND user_id = ?");
+        sqlx::query(&devices)
+            .bind(device_pk)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn touch_device(&self, device_pk: i64) -> Result<(), StoreError> {
         let sql = self.sql("UPDATE devices SET last_seen = ? WHERE id = ?");
         sqlx::query(&sql)

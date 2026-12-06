@@ -53,6 +53,8 @@ pub struct Settings {
     pub sealed_sender_enabled: bool,
     pub sealed_sender_cert_ttl_secs: i64,
     pub sealed_server_cert_ttl_secs: i64,
+    pub sealed_message_retention_secs: i64,
+    pub deleted_message_retention_secs: i64,
     pub ws_ticket_ttl: i64,
 }
 
@@ -106,6 +108,8 @@ impl Default for Settings {
             sealed_sender_enabled: true,
             sealed_sender_cert_ttl_secs: 86_400,
             sealed_server_cert_ttl_secs: 31_536_000,
+            sealed_message_retention_secs: 604_800,
+            deleted_message_retention_secs: 2_592_000,
             ws_ticket_ttl: 60,
         }
     }
@@ -218,6 +222,14 @@ impl Settings {
         settings.sealed_server_cert_ttl_secs = parse_number(
             "SEALED_SERVER_CERT_TTL_SECONDS",
             settings.sealed_server_cert_ttl_secs,
+        )?;
+        settings.sealed_message_retention_secs = parse_number(
+            "SEALED_MESSAGE_RETENTION_SECONDS",
+            settings.sealed_message_retention_secs,
+        )?;
+        settings.deleted_message_retention_secs = parse_number(
+            "DELETED_MESSAGE_RETENTION_SECONDS",
+            settings.deleted_message_retention_secs,
         )?;
         settings.ws_ticket_ttl = parse_number("WS_TICKET_TTL_SECONDS", settings.ws_ticket_ttl)?;
         Ok(settings)

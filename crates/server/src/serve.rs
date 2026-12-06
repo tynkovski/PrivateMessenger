@@ -66,6 +66,14 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
+    // Periodic retention for sealed messages and long-deleted message
+    // envelopes. Aborted when the listener stops, before the store is closed.
+    let retention = tokio::spawn(retention_loop(
+        state.clone(),
+        settings.sealed_message_retention_secs,
+        settings.deleted_message_retention_secs,
+    ));
+
     let address: SocketAddr = format!("{}:{}", settings.host, settings.port)
         .parse()
         .with_context(|| {
@@ -124,6 +132,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
 
     // The listener has stopped; give the WebSocket writers a moment to flush
     // any queued Close frames before the database goes away.
+    retention.abort();
     state.hub.close_all(1001, "server shutting down");
     tokio::time::sleep(Duration::from_millis(100)).await;
     state.store.close().await;
@@ -137,6 +146,44 @@ fn is_loopback(host: &str) -> bool {
             .parse::<std::net::IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false)
+}
+
+/// Background retention: once an hour, purge delivered/expired sealed messages
+/// and the envelope copies of messages that were deleted long ago. A TTL of `0`
+/// disables that category.
+async fn retention_loop(state: AppState, sealed_ttl_secs: i64, deleted_ttl_secs: i64) {
+    if sealed_ttl_secs <= 0 && deleted_ttl_secs <= 0 {
+        return;
+    }
+    let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        ticker.tick().await;
+        let now = messenger_domain::now_ms();
+        if sealed_ttl_secs > 0 {
+            let cutoff = now.saturating_sub(sealed_ttl_secs.saturating_mul(1000));
+            match state.store.purge_sealed_messages(cutoff).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "purged expired sealed messages");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "sealed message purge failed"),
+            }
+        }
+        if deleted_ttl_secs > 0 {
+            let cutoff = now.saturating_sub(deleted_ttl_secs.saturating_mul(1000));
+            match state
+                .store
+                .purge_envelopes_for_deleted_messages(cutoff)
+                .await
+            {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "purged envelopes of deleted messages");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "envelope purge failed"),
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() {

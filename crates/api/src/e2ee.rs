@@ -74,3 +74,10 @@ pub struct PendingQuery {
     #[serde(default)]
     pub limit: Option<i64>,
 }
+
+/// One-time prekeys still available for the calling device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreKeyCountDto {
+    pub device_id: String,
+    pub count: i64,
+}

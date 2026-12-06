@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use messenger_api::{
-    BundleResponse, DeviceKeysDto, KeyUploadRequest, MessagesResponse, PendingQuery, PreKeyDto,
-    SenderKeyDto, SenderKeyUploadRequest, SenderKeysResponse,
+    BundleResponse, DeviceKeysDto, KeyUploadRequest, MessagesResponse, PendingQuery,
+    PreKeyCountDto, PreKeyDto, SenderKeyDto, SenderKeyUploadRequest, SenderKeysResponse,
 };
 use messenger_domain::{
     DEFAULT_PENDING_LIMIT, MAX_ONE_TIME_PREKEYS_PER_UPLOAD, MAX_PENDING_LIMIT,
@@ -49,6 +49,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/e2ee/chats/{chat_id}/sender-keys",
             get(get_sender_keys).put(put_sender_keys),
         )
+        .route("/v1/e2ee/prekeys/count", get(prekey_count))
         .route("/v1/e2ee/pending", get(pending))
 }
 
@@ -308,4 +309,25 @@ pub async fn pending(
     rows.truncate(limit as usize);
     let messages = render_messages(&state, rows, auth.device_pk).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
+}
+
+/// Remaining one-time prekeys for the calling device, so clients know when to
+/// top them up with `PUT /v1/e2ee/keys`.
+pub async fn prekey_count(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<PreKeyCountDto>> {
+    state.check_rate(
+        &format!("e2ee:{}", auth.user.id),
+        state.settings.rate_e2ee_per_min,
+        Duration::from_secs(60),
+    )?;
+    let count = state
+        .store
+        .one_time_prekey_count(auth.user.id, auth.device_pk)
+        .await?;
+    Ok(Json(PreKeyCountDto {
+        device_id: auth.device_external_id.clone(),
+        count,
+    }))
 }
