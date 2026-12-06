@@ -2,6 +2,11 @@
 
 use messenger_domain::{ChatKind, ChatRole, GuildChannelKind};
 
+/// A mute is active when it has a deadline in the future.
+fn mute_active(muted_until: Option<i64>, now: i64) -> bool {
+    muted_until.is_some_and(|until| until > now)
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct UserRow {
     pub id: i64,
@@ -179,11 +184,16 @@ pub struct MemberOnlyRow {
     pub user_id: i64,
     pub role: String,
     pub joined_at: i64,
+    pub muted_until: Option<i64>,
 }
 
 impl MemberOnlyRow {
     pub fn role(&self) -> ChatRole {
         ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        mute_active(self.muted_until, now)
     }
 }
 
@@ -193,6 +203,7 @@ pub struct MemberRow {
     pub user_id: i64,
     pub role: String,
     pub joined_at: i64,
+    pub muted_until: Option<i64>,
     pub username: String,
     pub display_name: String,
     pub avatar_id: Option<i64>,
@@ -203,6 +214,10 @@ pub struct MemberRow {
 impl MemberRow {
     pub fn role(&self) -> ChatRole {
         ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        mute_active(self.muted_until, now)
     }
 }
 
@@ -248,11 +263,16 @@ pub struct GuildMemberRow {
     pub user_id: i64,
     pub role: String,
     pub joined_at: i64,
+    pub muted_until: Option<i64>,
 }
 
 impl GuildMemberRow {
     pub fn role(&self) -> ChatRole {
         ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
+    }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        mute_active(self.muted_until, now)
     }
 }
 
@@ -263,6 +283,7 @@ pub struct GuildMemberDetailRow {
     pub user_id: i64,
     pub role: String,
     pub joined_at: i64,
+    pub muted_until: Option<i64>,
     pub username: String,
     pub display_name: String,
     pub avatar_id: Option<i64>,
@@ -274,6 +295,22 @@ impl GuildMemberDetailRow {
     pub fn role(&self) -> ChatRole {
         ChatRole::parse(&self.role).unwrap_or(ChatRole::Member)
     }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        mute_active(self.muted_until, now)
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GuildBanRow {
+    pub guild_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub banned_by: i64,
+    pub reason: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

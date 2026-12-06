@@ -170,6 +170,11 @@ impl ChatRole {
         matches!(self, ChatRole::Owner | ChatRole::Admin)
     }
 
+    /// Whether this role may mute other members (moderator and above).
+    pub fn can_mute(self) -> bool {
+        !matches!(self, ChatRole::Member)
+    }
+
     /// Moderators and above may remove or moderate other people's comments.
     pub fn can_moderate_comments(self) -> bool {
         !matches!(self, ChatRole::Member)
@@ -274,6 +279,9 @@ mod tests {
         assert!(ChatRole::Moderator.can_moderate_comments());
         assert!(ChatRole::Admin.can_moderate_comments());
         assert!(!ChatRole::Member.can_moderate_comments());
+
+        assert!(ChatRole::Moderator.can_mute());
+        assert!(!ChatRole::Member.can_mute());
 
         assert_eq!(ChatKind::parse("channel"), Some(ChatKind::Channel));
         assert!(ChatKind::Channel.is_channel());

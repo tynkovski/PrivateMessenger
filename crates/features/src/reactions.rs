@@ -57,7 +57,8 @@ pub async fn add(
     let emoji = normalize_reaction(&emoji)
         .ok_or_else(|| AppError::BadRequest("unsupported reaction".to_string()))?;
     let message = load_message(&state, id).await?;
-    require_visible_message(&state, message.chat_id, id, auth.user.id).await?;
+    let (_, member) = require_visible_message(&state, message.chat_id, id, auth.user.id).await?;
+    crate::chats::ensure_not_muted(&member)?;
     state.store.add_reaction(id, auth.user.id, emoji).await?;
     let reactions = reactions_for(&state, id).await?;
     broadcast_chat(

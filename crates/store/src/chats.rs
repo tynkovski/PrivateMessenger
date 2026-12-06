@@ -96,8 +96,8 @@ impl Store {
 
     pub async fn members(&self, chat_id: i64) -> Result<Vec<MemberRow>, StoreError> {
         let sql = self.sql(
-            "SELECT cm.chat_id, cm.user_id, cm.role, cm.joined_at, u.username, \
-             u.display_name, u.avatar_id, u.privacy_avatar, u.privacy_presence \
+            "SELECT cm.chat_id, cm.user_id, cm.role, cm.joined_at, cm.muted_until, \
+             u.username, u.display_name, u.avatar_id, u.privacy_avatar, u.privacy_presence \
              FROM chat_members cm JOIN users u ON u.id = cm.user_id \
              WHERE cm.chat_id = ? AND u.deleted_at IS NULL ORDER BY cm.joined_at ASC",
         );
@@ -214,6 +214,50 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Sets (or clears, with `None`) a member's mute deadline.
+    pub async fn set_member_mute(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        muted_until: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let sql =
+            self.sql("UPDATE chat_members SET muted_until = ? WHERE chat_id = ? AND user_id = ?");
+        sqlx::query(&sql)
+            .bind(muted_until)
+            .bind(chat_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Clears mute deadlines that have already passed. Mutes are already
+    /// ignored at request time; this only keeps the tables tidy.
+    pub async fn clear_expired_mutes(&self, now: i64) -> Result<u64, StoreError> {
+        let chat_sql = self.sql(
+            "UPDATE chat_members SET muted_until = NULL \
+             WHERE muted_until IS NOT NULL AND muted_until <= ?",
+        );
+        let guild_sql = self.sql(
+            "UPDATE guild_members SET muted_until = NULL \
+             WHERE muted_until IS NOT NULL AND muted_until <= ?",
+        );
+        let mut tx = self.pool.begin().await?;
+        let chat = sqlx::query(&chat_sql)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let guild = sqlx::query(&guild_sql)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(chat + guild)
     }
 
     pub async fn transfer_ownership(

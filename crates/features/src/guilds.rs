@@ -14,14 +14,15 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use messenger_api::{
-    AddGuildMemberRequest, CreateGuildChannelRequest, CreateGuildRequest, GuildChannelDto,
-    GuildDetailDto, GuildDto, GuildMemberDto, SetGuildRoleRequest, TransferGuildRequest,
-    UpdateGuildChannelRequest, UpdateGuildRequest, VoiceChannelStateDto, VoiceJoinResponseDto,
+    AddGuildMemberRequest, CreateGuildBanRequest, CreateGuildChannelRequest, CreateGuildRequest,
+    GuildBanDto, GuildChannelDto, GuildDetailDto, GuildDto, GuildMemberDto, MuteMemberRequest,
+    SetGuildRoleRequest, TransferGuildRequest, UpdateGuildChannelRequest, UpdateGuildRequest,
+    VoiceChannelStateDto, VoiceDeafenRequest, VoiceJoinResponseDto, VoiceMuteRequest,
     VoiceParticipantDto,
 };
-use messenger_domain::{ChatRole, now_ms, validate_chat_title};
+use messenger_domain::{ChatRole, MAX_BAN_REASON_CHARS, now_ms, validate_chat_title};
 use messenger_store::{
-    GuildChannelRow, GuildListRow, GuildMemberDetailRow, GuildMemberRow, GuildRow,
+    GuildBanRow, GuildChannelRow, GuildListRow, GuildMemberDetailRow, GuildMemberRow, GuildRow,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -35,7 +36,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/guilds/{id}/members", get(members).post(add_member))
         .route("/v1/guilds/{id}/members/{user_id}", delete(remove_member))
+        .route("/v1/guilds/{id}/members/{user_id}/kick", post(kick_member))
         .route("/v1/guilds/{id}/members/{user_id}/role", put(set_role))
+        .route(
+            "/v1/guilds/{id}/members/{user_id}/mute",
+            post(mute_member).delete(unmute_member),
+        )
+        .route("/v1/guilds/{id}/bans", get(list_bans).post(ban_member))
+        .route("/v1/guilds/{id}/bans/{user_id}", delete(unban_member))
         .route("/v1/guilds/{id}/leave", post(leave))
         .route("/v1/guilds/{id}/transfer", post(transfer))
         .route("/v1/guilds/{id}/channels", post(create_channel))
@@ -54,6 +62,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/guilds/{id}/channels/{channel_id}/voice/leave",
             post(voice_leave),
+        )
+        .route(
+            "/v1/guilds/{id}/channels/{channel_id}/voice/{user_id}/mute",
+            put(voice_mute),
+        )
+        .route(
+            "/v1/guilds/{id}/channels/{channel_id}/voice/{user_id}/deafen",
+            put(voice_deafen),
         )
 }
 
@@ -133,6 +149,11 @@ fn guild_channel_dto(channel: &GuildChannelRow) -> GuildChannelDto {
 
 fn guild_member_dto(row: &GuildMemberDetailRow, viewer: i64, online: bool) -> GuildMemberDto {
     let is_self = viewer == row.user_id;
+    let now = now_ms();
+    let muted = row.is_muted(now);
+    let muted_until = row
+        .muted_until
+        .filter(|until| *until > now && *until != i64::MAX);
     GuildMemberDto {
         user_id: row.user_id,
         username: row.username.clone(),
@@ -144,6 +165,8 @@ fn guild_member_dto(row: &GuildMemberDetailRow, viewer: i64, online: bool) -> Gu
         },
         role: row.role(),
         joined_at: row.joined_at,
+        muted,
+        muted_until,
         online: if row.privacy_presence != 0 || is_self {
             online
         } else {
@@ -169,6 +192,37 @@ fn voice_participant_dto(
         device_pk: participant.device_pk,
         joined_at: participant.joined_at,
         muted: participant.muted,
+        muted_by: participant.muted_by,
+        deafened: participant.deafened,
+        deafened_by: participant.deafened_by,
+    }
+}
+
+fn guild_ban_dto(row: &GuildBanRow) -> GuildBanDto {
+    GuildBanDto {
+        user_id: row.user_id,
+        username: row.username.clone(),
+        display_name: row.display_name.clone(),
+        banned_by: row.banned_by,
+        reason: row.reason.clone(),
+        created_at: row.created_at,
+        expires_at: row.expires_at,
+    }
+}
+
+/// Validates a ban deadline. Unlike mutes, `None` means an indefinite ban and
+/// is stored as `NULL` rather than a sentinel.
+fn resolve_ban_expiry(expires_at: Option<i64>) -> Result<Option<i64>> {
+    match expires_at {
+        Some(value) => {
+            if value <= now_ms() {
+                return Err(AppError::BadRequest(
+                    "expires_at must be in the future".to_string(),
+                ));
+            }
+            Ok(Some(value))
+        }
+        None => Ok(None),
     }
 }
 
@@ -376,6 +430,7 @@ pub async fn delete_guild(
         state.voice.remove(&key);
     }
     state.store.clear_guild_members(id).await?;
+    state.store.clear_guild_bans(id).await?;
     state.store.soft_delete_guild(id).await?;
     state.hub.broadcast(&member_ids, &events::guild_deleted(id));
     Ok(StatusCode::NO_CONTENT)
@@ -415,6 +470,11 @@ pub async fn add_member(
         .await?
         .filter(|user| !user.is_deleted())
         .ok_or_else(|| AppError::NotFound("user not found".to_string()))?;
+    if state.store.is_guild_banned(id, target.id, now_ms()).await? {
+        return Err(AppError::Forbidden(
+            "user is banned from this guild".to_string(),
+        ));
+    }
     if state.store.guild_member(id, target.id).await?.is_some() {
         return Err(AppError::Conflict("user is already a member".to_string()));
     }
@@ -454,23 +514,23 @@ pub async fn add_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn remove_member(
-    State(state): State<AppState>,
-    auth: Auth,
-    Path((id, user_id)): Path<(i64, i64)>,
-) -> Result<StatusCode> {
-    let member = require_guild_member(&state, id, auth.user.id).await?;
-    if !member.role().can_edit_chat() {
+async fn kick_inner(
+    state: &AppState,
+    guild: &GuildRow,
+    actor: &GuildMemberRow,
+    actor_id: i64,
+    user_id: i64,
+) -> Result<()> {
+    if !actor.role().can_edit_chat() {
         return Err(AppError::Forbidden(
             "you cannot remove members from this guild".to_string(),
         ));
     }
-    if user_id == auth.user.id {
+    if user_id == actor_id {
         return Err(AppError::BadRequest(
             "use leave to leave the guild".to_string(),
         ));
     }
-    let guild = load_guild(&state, id).await?;
     if user_id == guild.owner_id {
         return Err(AppError::Forbidden(
             "the owner cannot be removed".to_string(),
@@ -478,27 +538,155 @@ pub async fn remove_member(
     }
     let target = state
         .store
-        .guild_member(id, user_id)
+        .guild_member(guild.id, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
-    if member.role() == ChatRole::Admin && target.role() >= ChatRole::Admin {
+    if actor.role() == ChatRole::Admin && target.role() >= ChatRole::Admin {
         return Err(AppError::Forbidden(
             "only the owner can remove an admin".to_string(),
         ));
     }
-    state.store.remove_guild_member(id, user_id).await?;
-    for (_, chat_id) in state.store.guild_text_chat_ids(id).await? {
+    state.store.remove_guild_member(guild.id, user_id).await?;
+    for (_, chat_id) in state.store.guild_text_chat_ids(guild.id).await? {
         state.store.remove_member(chat_id, user_id).await?;
     }
-    if let Some((_, participant)) = state.voice.remove(&(id, user_id)) {
+    if let Some((_, participant)) = state.voice.remove(&(guild.id, user_id)) {
         broadcast_guild(
-            &state,
-            id,
-            events::voice_left(id, participant.channel_id, user_id),
+            state,
+            guild.id,
+            events::voice_left(guild.id, participant.channel_id, user_id),
         )
         .await?;
     }
-    broadcast_guild(&state, id, events::guild_member_removed(id, user_id)).await?;
+    broadcast_guild(
+        state,
+        guild.id,
+        events::guild_member_removed(guild.id, user_id),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let member = require_guild_member(&state, id, auth.user.id).await?;
+    let guild = load_guild(&state, id).await?;
+    kick_inner(&state, &guild, &member, auth.user.id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn kick_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let member = require_guild_member(&state, id, auth.user.id).await?;
+    let guild = load_guild(&state, id).await?;
+    kick_inner(&state, &guild, &member, auth.user.id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_bans(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<GuildBanDto>>> {
+    let actor = require_guild_member(&state, id, auth.user.id).await?;
+    if !actor.role().can_edit_chat() {
+        return Err(AppError::Forbidden(
+            "you cannot view bans in this guild".to_string(),
+        ));
+    }
+    let rows = state.store.guild_bans(id, now_ms()).await?;
+    Ok(Json(rows.iter().map(guild_ban_dto).collect()))
+}
+
+pub async fn ban_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+    Json(request): Json<CreateGuildBanRequest>,
+) -> Result<StatusCode> {
+    let actor = require_guild_member(&state, id, auth.user.id).await?;
+    if !actor.role().can_edit_chat() {
+        return Err(AppError::Forbidden(
+            "you cannot ban members in this guild".to_string(),
+        ));
+    }
+    if request.user_id == auth.user.id {
+        return Err(AppError::BadRequest("you cannot ban yourself".to_string()));
+    }
+    let guild = load_guild(&state, id).await?;
+    if request.user_id == guild.owner_id {
+        return Err(AppError::Forbidden(
+            "the owner cannot be banned".to_string(),
+        ));
+    }
+    let target_user = state
+        .store
+        .user_by_id(request.user_id)
+        .await?
+        .filter(|user| !user.is_deleted())
+        .ok_or_else(|| AppError::NotFound("user not found".to_string()))?;
+    let target_member = state.store.guild_member(id, request.user_id).await?;
+    if let Some(target) = &target_member
+        && actor.role() <= target.role()
+    {
+        return Err(AppError::Forbidden(
+            "you cannot ban a member with an equal or higher role".to_string(),
+        ));
+    }
+    let expires_at = resolve_ban_expiry(request.expires_at)?;
+    let reason = request.reason.unwrap_or_default().trim().to_string();
+    if reason.chars().count() > MAX_BAN_REASON_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "reason must be at most {MAX_BAN_REASON_CHARS} characters"
+        )));
+    }
+    state
+        .store
+        .ban_guild_member(id, target_user.id, auth.user.id, &reason, expires_at)
+        .await?;
+    if target_member.is_some() {
+        state.store.remove_guild_member(id, target_user.id).await?;
+        for (_, chat_id) in state.store.guild_text_chat_ids(id).await? {
+            state.store.remove_member(chat_id, target_user.id).await?;
+        }
+        if let Some((_, participant)) = state.voice.remove(&(id, target_user.id)) {
+            broadcast_guild(
+                &state,
+                id,
+                events::voice_left(id, participant.channel_id, target_user.id),
+            )
+            .await?;
+        }
+        broadcast_guild(&state, id, events::guild_member_removed(id, target_user.id)).await?;
+    }
+    broadcast_guild(
+        &state,
+        id,
+        events::guild_member_banned(id, target_user.id, auth.user.id, &reason, expires_at),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unban_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let actor = require_guild_member(&state, id, auth.user.id).await?;
+    if !actor.role().can_edit_chat() {
+        return Err(AppError::Forbidden(
+            "you cannot unban members in this guild".to_string(),
+        ));
+    }
+    state.store.unban_guild_member(id, user_id).await?;
+    broadcast_guild(&state, id, events::guild_member_unbanned(id, user_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -570,6 +758,200 @@ pub async fn set_role(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn mute_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+    Json(request): Json<MuteMemberRequest>,
+) -> Result<StatusCode> {
+    let member = require_guild_member(&state, id, auth.user.id).await?;
+    if user_id == auth.user.id {
+        return Err(AppError::BadRequest("you cannot mute yourself".to_string()));
+    }
+    let target = state
+        .store
+        .guild_member(id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+    crate::chats::ensure_can_mute(member.role(), target.role())?;
+    let muted_until = crate::chats::resolve_mute_expiry(request.expires_at)?;
+    state
+        .store
+        .set_guild_member_mute(id, user_id, muted_until)
+        .await?;
+    // Keep every backing text channel in sync so the write check applies.
+    for (_, chat_id) in state.store.guild_text_chat_ids(id).await? {
+        state
+            .store
+            .set_member_mute(chat_id, user_id, muted_until)
+            .await?;
+    }
+    broadcast_guild(
+        &state,
+        id,
+        events::guild_member_muted(id, user_id, muted_until),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unmute_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let member = require_guild_member(&state, id, auth.user.id).await?;
+    if user_id == auth.user.id {
+        return Err(AppError::BadRequest(
+            "you cannot unmute yourself; ask a moderator".to_string(),
+        ));
+    }
+    let target = state
+        .store
+        .guild_member(id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+    crate::chats::ensure_can_mute(member.role(), target.role())?;
+    state.store.set_guild_member_mute(id, user_id, None).await?;
+    for (_, chat_id) in state.store.guild_text_chat_ids(id).await? {
+        state.store.set_member_mute(chat_id, user_id, None).await?;
+    }
+    broadcast_guild(&state, id, events::guild_member_muted(id, user_id, None)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Clone, Copy)]
+enum VoiceToggle {
+    Mute,
+    Deafen,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_voice_toggle(
+    state: &AppState,
+    actor: &GuildMemberRow,
+    actor_id: i64,
+    guild_id: i64,
+    channel_id: i64,
+    user_id: i64,
+    toggle: VoiceToggle,
+    value: bool,
+) -> Result<VoiceParticipantDto> {
+    let channel = load_channel(state, guild_id, channel_id).await?;
+    if !channel.kind().is_voice() {
+        return Err(AppError::BadRequest(
+            "this channel is not a voice channel".to_string(),
+        ));
+    }
+    let mut participant = state
+        .voice
+        .get(&(guild_id, user_id))
+        .map(|entry| entry.value().clone())
+        .filter(|participant| participant.channel_id == channel_id)
+        .ok_or_else(|| AppError::NotFound("user is not in this voice channel".to_string()))?;
+
+    let server_controlled = match toggle {
+        VoiceToggle::Mute => participant.muted_by,
+        VoiceToggle::Deafen => participant.deafened_by,
+    };
+    if user_id == actor_id {
+        // Self toggles; a server-controlled toggle cannot be lifted by the target.
+        if server_controlled.is_some_and(|by| by != actor_id) {
+            return Err(AppError::Forbidden(match toggle {
+                VoiceToggle::Mute => "you are server-muted and cannot change it".to_string(),
+                VoiceToggle::Deafen => "you are server-deafened and cannot change it".to_string(),
+            }));
+        }
+        match toggle {
+            VoiceToggle::Mute => {
+                participant.muted = value;
+                participant.muted_by = None;
+            }
+            VoiceToggle::Deafen => {
+                participant.deafened = value;
+                participant.deafened_by = None;
+            }
+        }
+    } else {
+        let target = state
+            .store
+            .guild_member(guild_id, user_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+        crate::chats::ensure_can_mute(actor.role(), target.role())?;
+        let by = if value { Some(actor_id) } else { None };
+        match toggle {
+            VoiceToggle::Mute => {
+                participant.muted = value;
+                participant.muted_by = by;
+            }
+            VoiceToggle::Deafen => {
+                participant.deafened = value;
+                participant.deafened_by = by;
+            }
+        }
+    }
+    state.voice.insert((guild_id, user_id), participant.clone());
+
+    let members = state.store.guild_members(guild_id).await?;
+    let members_by_id = member_map(&members);
+    let member = members_by_id
+        .get(&user_id)
+        .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+    let response = voice_participant_dto(&participant, member, actor_id);
+    // Broadcast with viewer 0 so other members' avatars respect privacy.
+    let broadcast = voice_participant_dto(&participant, member, 0);
+    broadcast_guild(
+        state,
+        guild_id,
+        events::voice_updated(guild_id, channel_id, &broadcast),
+    )
+    .await?;
+    Ok(response)
+}
+
+pub async fn voice_mute(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, channel_id, user_id)): Path<(i64, i64, i64)>,
+    Json(request): Json<VoiceMuteRequest>,
+) -> Result<Json<VoiceParticipantDto>> {
+    let actor = require_guild_member(&state, id, auth.user.id).await?;
+    let dto = apply_voice_toggle(
+        &state,
+        &actor,
+        auth.user.id,
+        id,
+        channel_id,
+        user_id,
+        VoiceToggle::Mute,
+        request.muted,
+    )
+    .await?;
+    Ok(Json(dto))
+}
+
+pub async fn voice_deafen(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, channel_id, user_id)): Path<(i64, i64, i64)>,
+    Json(request): Json<VoiceDeafenRequest>,
+) -> Result<Json<VoiceParticipantDto>> {
+    let actor = require_guild_member(&state, id, auth.user.id).await?;
+    let dto = apply_voice_toggle(
+        &state,
+        &actor,
+        auth.user.id,
+        id,
+        channel_id,
+        user_id,
+        VoiceToggle::Deafen,
+        request.deafened,
+    )
+    .await?;
+    Ok(Json(dto))
 }
 
 pub async fn transfer(
@@ -647,13 +1029,19 @@ pub async fn create_channel(
             .create_chat("group", name, guild.owner_id, &member_ids, None, false)
             .await?;
         state.store.set_chat_guild(chat_id, Some(id)).await?;
-        // Mirror guild roles onto the backing chat so message moderation and
-        // pin permissions stay consistent.
+        // Mirror guild roles and mutes onto the backing chat so message
+        // moderation and pin/mute permissions stay consistent.
         for row in &member_rows {
             if row.user_id != guild.owner_id {
                 state
                     .store
                     .set_role(chat_id, row.user_id, row.role())
+                    .await?;
+            }
+            if row.muted_until.is_some() {
+                state
+                    .store
+                    .set_member_mute(chat_id, row.user_id, row.muted_until)
                     .await?;
             }
         }
@@ -787,6 +1175,9 @@ pub async fn voice_join(
         device_pk: auth.device_pk,
         joined_at: now_ms(),
         muted: false,
+        muted_by: None,
+        deafened: false,
+        deafened_by: None,
     };
     state.voice.insert((id, auth.user.id), participant.clone());
 

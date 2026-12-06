@@ -70,6 +70,18 @@ pub async fn run_gc() -> Result<()> {
         }
     }
 
+    match store.clear_expired_mutes(now).await {
+        Ok(removed) if removed > 0 => tracing::info!(removed, "cleared expired mutes"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "expired mute cleanup failed"),
+    }
+
+    match store.purge_expired_guild_bans(now).await {
+        Ok(removed) if removed > 0 => tracing::info!(removed, "purged expired guild bans"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "expired guild ban cleanup failed"),
+    }
+
     store.close().await;
     Ok(())
 }

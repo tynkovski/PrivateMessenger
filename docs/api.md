@@ -306,6 +306,31 @@ the chat for everyone and emits `chat.deleted`.
 | PUT | `/v1/chats/{id}/members/{user_id}/role` | `{"role":"moderator"}` | owner only; `owner` is rejected (use transfer) |
 | POST | `/v1/chats/{id}/leave` | | direct chat → deleted; group/channel owner must transfer first (`409`) |
 | POST | `/v1/chats/{id}/transfer` | `{"user_id":3}` | owner → admin, target → owner |
+| POST | `/v1/chats/{id}/members/{user_id}/mute` | `{"expires_at": null \| 1730000000000}` | mute (moderator+); `null` = indefinite |
+| DELETE | `/v1/chats/{id}/members/{user_id}/mute` | | lift the mute |
+
+### Mutes
+
+A mute is per-member and time-limited. `expires_at` is Unix milliseconds; `null`
+means an indefinite mute. Only members ranked **below** the caller can be muted
+(`owner > admin > moderator > member`), moderators and above may mute, and you
+cannot mute yourself. Direct chats do not support muting.
+
+While muted a member can still read, react-remove, delete their own messages,
+ack and pin (if their role allows), but cannot:
+
+- send messages, channel posts or comments (including attachments),
+- edit messages,
+- add reactions,
+- send `typing` frames over the WebSocket.
+
+`MemberDto.muted` is `true` while the mute is active. `MemberDto.muted_until`
+carries the deadline for a finite mute and is `null` when the member is not
+muted **or** the mute is indefinite. An already-passed deadline is treated as
+unmuted at request time, so no background job is needed to lift it.
+`messenger gc` clears stale deadlines. Changes emit `chat.member_muted` with
+`muted` and a nullable `muted_until` (indefinite mutes are `muted: true` with a
+`null` deadline).
 
 ## Channels
 
@@ -342,6 +367,8 @@ Private channels have no username; an admin adds subscribers with
 - Reactions work on posts and comments alike.
 - `MessageDto.comment_count` on a post is the number of non-deleted comments;
   it is `0` for comments.
+- Chat mutes (see [Mutes](#mutes)) apply to comments and to posts by a muted
+  admin alike.
 
 The normal message routes create posts; two channel-specific routes handle
 comments:
@@ -392,7 +419,13 @@ roles are mirrored onto each text channel's backing chat.
 | GET | `/v1/guilds/{id}/members` | `GuildMemberDto[]` |
 | POST | `/v1/guilds/{id}/members` | `{"user_id":2}` (owner/admin) |
 | DELETE | `/v1/guilds/{id}/members/{user_id}` | remove (owner; admin cannot remove an admin) |
+| POST | `/v1/guilds/{id}/members/{user_id}/kick` | kick (owner/admin; no ban) |
 | PUT | `/v1/guilds/{id}/members/{user_id}/role` | `{"role":"moderator"}` (owner only) |
+| POST | `/v1/guilds/{id}/members/{user_id}/mute` | `{"expires_at": null \| 1730000000000}` | guild-wide mute (moderator+) |
+| DELETE | `/v1/guilds/{id}/members/{user_id}/mute` | | lift the guild mute |
+| GET | `/v1/guilds/{id}/bans` | | effective bans (`GuildBanDto[]`) |
+| POST | `/v1/guilds/{id}/bans` | `{"user_id":2,"expires_at":null,"reason":"spam"}` | ban + remove |
+| DELETE | `/v1/guilds/{id}/bans/{user_id}` | | unban |
 | POST | `/v1/guilds/{id}/leave` | leave; owner must transfer first (`409`) |
 | POST | `/v1/guilds/{id}/transfer` | `{"user_id":2}` (owner only) |
 | POST | `/v1/guilds/{id}/channels` | `{"name":"general","kind":"text"}` or `kind:"voice"` |
@@ -401,6 +434,8 @@ roles are mirrored onto each text channel's backing chat.
 | GET | `/v1/guilds/{id}/channels/{channel_id}/voice` | voice roster |
 | POST | `/v1/guilds/{id}/channels/{channel_id}/voice/join` | join voice |
 | POST | `/v1/guilds/{id}/channels/{channel_id}/voice/leave` | leave voice |
+| PUT | `/v1/guilds/{id}/channels/{channel_id}/voice/{user_id}/mute` | `{"muted":true}` — self or moderator+ |
+| PUT | `/v1/guilds/{id}/channels/{channel_id}/voice/{user_id}/deafen` | `{"deafened":true}` — self or moderator+ |
 
 `GuildDetailDto` (flattened `GuildDto`):
 
@@ -443,8 +478,35 @@ old channel. Joining returns the current roster plus TURN credentials (or
 Media is WebRTC; signalling uses the existing WS `call.*` frames with
 `to_user_id`, which are now authorised for users sharing either a chat **or a
 guild**. Realtime events: `guild.created/updated/deleted`,
-`guild.member_added/removed/role_changed/ownership_transferred`,
-`guild.channel_created/updated/deleted`, `voice.joined`, `voice.left`.
+`guild.member_added/removed/role_changed/ownership_transferred/member_muted/member_banned/member_unbanned`,
+`guild.channel_created/updated/deleted`, `voice.joined`, `voice.left`,
+`voice.updated`.
+
+**Guild mutes** use the same rules and `expires_at` semantics as chat mutes. A
+guild mute is stored on `guild_members` and mirrored onto every backing text
+channel (and copied into channels created later), so it blocks messages and
+comments through the normal write checks. It does **not** affect voice; use the
+voice mute endpoint instead. `GuildMemberDto.muted` / `muted_until` expose the
+state and changes emit `guild.member_muted`.
+
+**Kicks and bans.** `POST .../members/{user_id}/kick` (and the older
+`DELETE .../members/{user_id}`) removes a member without banning them; an admin
+cannot kick an admin, and the owner cannot be kicked. Bans live in
+`guild_bans`: `POST /v1/guilds/{id}/bans` removes the user (if a member) and
+blocks `POST /v1/guilds/{id}/members` until the ban is lifted or expires. A
+`null` `expires_at` is an indefinite ban; a timestamp is checked at request time
+and `messenger gc` purges expired rows. Only owner/admin may ban, admins cannot
+ban admins, and the owner cannot be banned. `GET .../bans` returns only effective
+bans; `DELETE .../bans/{user_id}` unbans. Events: `guild.member_banned` and
+`guild.member_unbanned`.
+
+**Voice mute** and **deafen** are ephemeral and separate from the text mute. A
+participant may mute (microphone) or deafen (incoming audio) themselves (body
+`{"muted":true|false}` / `{"deafened":true|false}`), and a moderator+ may
+server-mute/server-deafen lower-ranked participants. A server-controlled toggle
+cannot be lifted by the target. The roster is returned by the join/roster calls
+and each toggle emits `voice.updated` with the participant (including `muted_by`
+and `deafened_by`).
 
 ## Messages
 

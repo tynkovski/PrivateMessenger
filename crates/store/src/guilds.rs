@@ -1,7 +1,7 @@
 //! Guilds (Discord-style servers), their members and named text/voice channels.
 
 use crate::models::{
-    GuildChannelRow, GuildListRow, GuildMemberDetailRow, GuildMemberRow, GuildRow,
+    GuildBanRow, GuildChannelRow, GuildListRow, GuildMemberDetailRow, GuildMemberRow, GuildRow,
 };
 use crate::{Store, StoreError, map_db_error};
 use messenger_domain::{ChatRole, GuildChannelKind};
@@ -83,8 +83,8 @@ impl Store {
         guild_id: i64,
     ) -> Result<Vec<GuildMemberDetailRow>, StoreError> {
         let sql = self.sql(
-            "SELECT gm.guild_id, gm.user_id, gm.role, gm.joined_at, u.username, \
-             u.display_name, u.avatar_id, u.privacy_avatar, u.privacy_presence \
+            "SELECT gm.guild_id, gm.user_id, gm.role, gm.joined_at, gm.muted_until, \
+             u.username, u.display_name, u.avatar_id, u.privacy_avatar, u.privacy_presence \
              FROM guild_members gm JOIN users u ON u.id = gm.user_id \
              WHERE gm.guild_id = ? AND u.deleted_at IS NULL ORDER BY gm.joined_at ASC",
         );
@@ -155,6 +155,24 @@ impl Store {
         let sql = self.sql("UPDATE guild_members SET role = ? WHERE guild_id = ? AND user_id = ?");
         sqlx::query(&sql)
             .bind(role.as_str().to_string())
+            .bind(guild_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets (or clears, with `None`) a guild member's mute deadline.
+    pub async fn set_guild_member_mute(
+        &self,
+        guild_id: i64,
+        user_id: i64,
+        muted_until: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let sql =
+            self.sql("UPDATE guild_members SET muted_until = ? WHERE guild_id = ? AND user_id = ?");
+        sqlx::query(&sql)
+            .bind(muted_until)
             .bind(guild_id)
             .bind(user_id)
             .execute(&self.pool)
@@ -331,6 +349,97 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    /// Whether `user_id` is currently banned from `guild_id`.
+    pub async fn is_guild_banned(
+        &self,
+        guild_id: i64,
+        user_id: i64,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let sql = self.sql(
+            "SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ? \
+             AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+        );
+        Ok(sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(guild_id)
+            .bind(user_id)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    pub async fn ban_guild_member(
+        &self,
+        guild_id: i64,
+        user_id: i64,
+        banned_by: i64,
+        reason: &str,
+        expires_at: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let sql = self.sql(
+            "INSERT INTO guild_bans (guild_id, user_id, banned_by, reason, created_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(guild_id, user_id) DO UPDATE SET \
+             banned_by = excluded.banned_by, reason = excluded.reason, \
+             created_at = excluded.created_at, expires_at = excluded.expires_at",
+        );
+        sqlx::query(&sql)
+            .bind(guild_id)
+            .bind(user_id)
+            .bind(banned_by)
+            .bind(reason.to_string())
+            .bind(now())
+            .bind(expires_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unban_guild_member(&self, guild_id: i64, user_id: i64) -> Result<(), StoreError> {
+        let sql = self.sql("DELETE FROM guild_bans WHERE guild_id = ? AND user_id = ?");
+        sqlx::query(&sql)
+            .bind(guild_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Effective (non-expired) bans with the banned user's profile.
+    pub async fn guild_bans(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<Vec<GuildBanRow>, StoreError> {
+        let sql = self.sql(
+            "SELECT b.guild_id, b.user_id, u.username, u.display_name, b.banned_by, \
+             b.reason, b.created_at, b.expires_at \
+             FROM guild_bans b JOIN users u ON u.id = b.user_id \
+             WHERE b.guild_id = ? AND (b.expires_at IS NULL OR b.expires_at > ?) \
+             ORDER BY b.created_at DESC",
+        );
+        Ok(sqlx::query_as::<sqlx::Any, GuildBanRow>(&sql)
+            .bind(guild_id)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn clear_guild_bans(&self, guild_id: i64) -> Result<(), StoreError> {
+        let sql = self.sql("DELETE FROM guild_bans WHERE guild_id = ?");
+        sqlx::query(&sql).bind(guild_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Deletes bans whose deadline has passed. Returns the number removed.
+    pub async fn purge_expired_guild_bans(&self, now: i64) -> Result<u64, StoreError> {
+        let sql =
+            self.sql("DELETE FROM guild_bans WHERE expires_at IS NOT NULL AND expires_at <= ?");
+        let result = sqlx::query(&sql).bind(now).execute(&self.pool).await?;
+        Ok(result.rows_affected())
     }
 
     /// Whether two users are members of a shared guild. Used to authorise call

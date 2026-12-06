@@ -79,6 +79,11 @@ pub struct GuildMemberDto {
     pub role: ChatRole,
     pub joined_at: i64,
     pub online: bool,
+    /// Whether the member is currently muted.
+    pub muted: bool,
+    /// Mute deadline in Unix ms. `null` when not muted **or** when the mute is
+    /// indefinite (see `muted`).
+    pub muted_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +95,46 @@ pub struct VoiceParticipantDto {
     pub device_pk: i64,
     pub joined_at: i64,
     pub muted: bool,
+    /// `Some(id)` when a moderator server-muted this participant; `None` for a
+    /// self-mute (or no mute).
+    pub muted_by: Option<i64>,
+    pub deafened: bool,
+    /// `Some(id)` when a moderator server-deafened this participant; `None` for
+    /// a self-deafen (or no deafen).
+    pub deafened_by: Option<i64>,
+}
+
+/// Toggle a voice participant's mute state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceMuteRequest {
+    pub muted: bool,
+}
+
+/// Toggle a voice participant's incoming-audio (deafen) state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceDeafenRequest {
+    pub deafened: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuildBanDto {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub banned_by: i64,
+    pub reason: String,
+    pub created_at: i64,
+    /// `null` for an indefinite ban.
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGuildBanRequest {
+    pub user_id: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

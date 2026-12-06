@@ -28,6 +28,12 @@ pub struct VoiceParticipant {
     pub device_pk: i64,
     pub joined_at: i64,
     pub muted: bool,
+    /// `Some(id)` means a moderator server-muted this participant; `None` means
+    /// the mute (if any) is a self-mute.
+    pub muted_by: Option<i64>,
+    pub deafened: bool,
+    /// `Some(id)` means a moderator server-deafened this participant.
+    pub deafened_by: Option<i64>,
 }
 
 #[derive(Clone)]

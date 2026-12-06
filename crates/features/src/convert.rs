@@ -4,7 +4,7 @@ use messenger_api::{
     ChannelInfoDto, ChatDetailDto, ChatDto, FileDto, MeDto, MemberDto, MessageDto, PrivacyDto,
     ReactionDto, UserDto,
 };
-use messenger_domain::{ChatKind, ChatRole};
+use messenger_domain::{ChatKind, ChatRole, now_ms};
 use messenger_store::{ChatListRow, ChatRow, FileRow, MemberRow, MessageRow, ReactionRow, UserRow};
 use std::collections::HashMap;
 
@@ -141,6 +141,13 @@ pub fn me_dto(user: &UserRow, device_id: &str, online: bool) -> MeDto {
 
 pub fn member_dto(member: &MemberRow, viewer: i64, online: bool) -> MemberDto {
     let is_self = viewer == member.user_id;
+    let now = now_ms();
+    let muted = member.is_muted(now);
+    // An indefinite mute (i64::MAX) is exposed as `muted: true, muted_until:
+    // null`; finite mutes carry their deadline.
+    let muted_until = member
+        .muted_until
+        .filter(|until| *until > now && *until != i64::MAX);
     MemberDto {
         user_id: member.user_id,
         username: member.username.clone(),
@@ -152,6 +159,8 @@ pub fn member_dto(member: &MemberRow, viewer: i64, online: bool) -> MemberDto {
         },
         role: member.role(),
         joined_at: member.joined_at,
+        muted,
+        muted_until,
         online: if member.privacy_presence != 0 || is_self {
             online
         } else {
@@ -232,6 +241,7 @@ mod tests {
             user_id: 2,
             role: "member".to_string(),
             joined_at: 0,
+            muted_until: None,
             username: "bob".to_string(),
             display_name: "Bob".to_string(),
             avatar_id: Some(7),

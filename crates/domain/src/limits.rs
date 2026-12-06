@@ -43,6 +43,7 @@ pub const MAX_CONTENT_TYPE_LEN: usize = 32;
 pub const MAX_SENDER_KEY_ID_LEN: usize = 256;
 pub const MAX_CHAT_TITLE_CHARS: usize = 64;
 pub const MAX_SEARCH_QUERY_CHARS: usize = 64;
+pub const MAX_BAN_REASON_CHARS: usize = 256;
 
 pub const DEFAULT_PAGE_SIZE: i64 = 50;
 pub const MAX_PAGE_SIZE: i64 = 100;

@@ -162,6 +162,20 @@ pub fn chat_ownership_transferred(chat_id: i64, owner_id: i64) -> Value {
     })
 }
 
+/// `muted_until` is `null` when the member was unmuted or the mute is
+/// indefinite; `muted` disambiguates the indefinite case.
+pub fn chat_member_muted(chat_id: i64, user_id: i64, muted_until: Option<i64>) -> Value {
+    let muted = muted_until.is_some();
+    let muted_until = muted_until.filter(|until| *until != i64::MAX);
+    json!({
+        "type": "chat.member_muted",
+        "chat_id": chat_id,
+        "user_id": user_id,
+        "muted": muted,
+        "muted_until": muted_until,
+    })
+}
+
 // ---------- guilds ----------
 
 pub fn guild_created(guild: &GuildDto) -> Value {
@@ -209,6 +223,45 @@ pub fn guild_ownership_transferred(guild_id: i64, owner_id: i64) -> Value {
     })
 }
 
+/// `muted_until` is `null` when the member was unmuted or the mute is
+/// indefinite; `muted` disambiguates the indefinite case.
+pub fn guild_member_muted(guild_id: i64, user_id: i64, muted_until: Option<i64>) -> Value {
+    let muted = muted_until.is_some();
+    let muted_until = muted_until.filter(|until| *until != i64::MAX);
+    json!({
+        "type": "guild.member_muted",
+        "guild_id": guild_id,
+        "user_id": user_id,
+        "muted": muted,
+        "muted_until": muted_until,
+    })
+}
+
+pub fn guild_member_banned(
+    guild_id: i64,
+    user_id: i64,
+    banned_by: i64,
+    reason: &str,
+    expires_at: Option<i64>,
+) -> Value {
+    json!({
+        "type": "guild.member_banned",
+        "guild_id": guild_id,
+        "user_id": user_id,
+        "banned_by": banned_by,
+        "reason": reason,
+        "expires_at": expires_at,
+    })
+}
+
+pub fn guild_member_unbanned(guild_id: i64, user_id: i64) -> Value {
+    json!({
+        "type": "guild.member_unbanned",
+        "guild_id": guild_id,
+        "user_id": user_id,
+    })
+}
+
 pub fn guild_channel_created(guild_id: i64, channel: &GuildChannelDto) -> Value {
     json!({
         "type": "guild.channel_created",
@@ -250,6 +303,15 @@ pub fn voice_left(guild_id: i64, channel_id: i64, user_id: i64) -> Value {
         "guild_id": guild_id,
         "channel_id": channel_id,
         "user_id": user_id,
+    })
+}
+
+pub fn voice_updated(guild_id: i64, channel_id: i64, participant: &VoiceParticipantDto) -> Value {
+    json!({
+        "type": "voice.updated",
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "participant": participant,
     })
 }
 

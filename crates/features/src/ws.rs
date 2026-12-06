@@ -229,7 +229,8 @@ async fn handle_frame(state: &AppState, auth: &Auth, text: &str) -> Result<()> {
                 .get("chat_id")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| AppError::BadRequest("chat_id is required".to_string()))?;
-            require_member(state, chat_id, auth.user.id).await?;
+            let member = require_member(state, chat_id, auth.user.id).await?;
+            crate::chats::ensure_not_muted(&member)?;
             let members = state.store.member_ids(chat_id).await?;
             let recipients: Vec<i64> = members
                 .into_iter()

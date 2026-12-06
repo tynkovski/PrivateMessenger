@@ -12,10 +12,10 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use messenger_api::{
     AddMemberRequest, ChannelInfoDto, ChatDetailDto, ChatDto, CreateChatRequest, ListChatsQuery,
-    MemberDto, SetRoleRequest, TransferOwnershipRequest, UpdateChatRequest,
+    MemberDto, MuteMemberRequest, SetRoleRequest, TransferOwnershipRequest, UpdateChatRequest,
 };
 use messenger_domain::{
-    ChatKind, ChatRole, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, clamp_limit, normalize_username,
+    ChatKind, ChatRole, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, clamp_limit, normalize_username, now_ms,
     validate_chat_title,
 };
 use messenger_store::{ChatRow, MemberOnlyRow};
@@ -32,6 +32,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/chats/{id}/members", get(members).post(add_member))
         .route("/v1/chats/{id}/members/{user_id}", delete(remove_member))
         .route("/v1/chats/{id}/members/{user_id}/role", put(set_role))
+        .route(
+            "/v1/chats/{id}/members/{user_id}/mute",
+            post(mute_member).delete(unmute_member),
+        )
         .route("/v1/chats/{id}/leave", post(leave))
         .route("/v1/chats/{id}/transfer", post(transfer))
         // Public channels are discoverable and joinable by @username.
@@ -70,6 +74,47 @@ fn ensure_not_guild_managed(chat: &ChatRow) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Rejects writes from a member whose mute is still in effect.
+pub(crate) fn ensure_not_muted(member: &MemberOnlyRow) -> Result<()> {
+    if member.is_muted(now_ms()) {
+        return Err(AppError::Forbidden(
+            "you are muted in this chat".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// A member may mute lower-ranked members only; moderators and above can mute.
+pub(crate) fn ensure_can_mute(actor: ChatRole, target: ChatRole) -> Result<()> {
+    if !actor.can_mute() {
+        return Err(AppError::Forbidden(
+            "you cannot mute members in this chat".to_string(),
+        ));
+    }
+    if actor <= target {
+        return Err(AppError::Forbidden(
+            "you cannot mute a member with an equal or higher role".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a nullable `expires_at` into a stored deadline. `None` means an
+/// indefinite mute; a past deadline is rejected.
+pub(crate) fn resolve_mute_expiry(expires_at: Option<i64>) -> Result<Option<i64>> {
+    match expires_at {
+        Some(value) => {
+            if value <= now_ms() {
+                return Err(AppError::BadRequest(
+                    "expires_at must be in the future".to_string(),
+                ));
+            }
+            Ok(Some(value))
+        }
+        None => Ok(Some(i64::MAX)),
+    }
 }
 
 fn history_since(chat: &ChatRow, member: &MemberOnlyRow) -> Option<i64> {
@@ -626,6 +671,72 @@ pub async fn transfer(
         events::chat_ownership_transferred(id, request.user_id),
     )
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn mute_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+    Json(request): Json<MuteMemberRequest>,
+) -> Result<StatusCode> {
+    let member = require_member(&state, id, auth.user.id).await?;
+    let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
+    if chat.kind() == ChatKind::Direct {
+        return Err(AppError::BadRequest(
+            "direct chats do not support muting".to_string(),
+        ));
+    }
+    if user_id == auth.user.id {
+        return Err(AppError::BadRequest("you cannot mute yourself".to_string()));
+    }
+    let target = state
+        .store
+        .member(id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+    ensure_can_mute(member.role(), target.role())?;
+    let muted_until = resolve_mute_expiry(request.expires_at)?;
+    state
+        .store
+        .set_member_mute(id, user_id, muted_until)
+        .await?;
+    broadcast_chat(
+        &state,
+        id,
+        events::chat_member_muted(id, user_id, muted_until),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unmute_member(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let member = require_member(&state, id, auth.user.id).await?;
+    let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
+    if chat.kind() == ChatKind::Direct {
+        return Err(AppError::BadRequest(
+            "direct chats do not support muting".to_string(),
+        ));
+    }
+    if user_id == auth.user.id {
+        return Err(AppError::BadRequest(
+            "you cannot unmute yourself; ask a moderator".to_string(),
+        ));
+    }
+    let target = state
+        .store
+        .member(id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("member not found".to_string()))?;
+    ensure_can_mute(member.role(), target.role())?;
+    state.store.set_member_mute(id, user_id, None).await?;
+    broadcast_chat(&state, id, events::chat_member_muted(id, user_id, None)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -308,6 +308,7 @@ async fn send_inner(
     forced_comment_on: Option<i64>,
 ) -> Result<Json<MessagesResponse>> {
     let member = require_member(state, chat_id, auth.user.id).await?;
+    crate::chats::ensure_not_muted(&member)?;
     let chat = load_chat(state, chat_id).await?;
     if !state.limiter.check(
         &format!("write:{}", auth.user.id),
@@ -582,7 +583,8 @@ pub async fn edit(
     Json(request): Json<EditMessageRequest>,
 ) -> Result<Json<MessageDto>> {
     let chat_id = message_chat_id(&state, id).await?;
-    let (message, _) = require_visible_message(&state, chat_id, id, auth.user.id).await?;
+    let (message, member) = require_visible_message(&state, chat_id, id, auth.user.id).await?;
+    crate::chats::ensure_not_muted(&member)?;
     if message.sender_id != auth.user.id {
         return Err(AppError::Forbidden(
             "you can only edit your own messages".to_string(),

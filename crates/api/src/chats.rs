@@ -47,6 +47,11 @@ pub struct MemberDto {
     pub role: ChatRole,
     pub joined_at: i64,
     pub online: bool,
+    /// Whether the member is currently muted.
+    pub muted: bool,
+    /// Mute deadline in Unix ms. `null` when not muted **or** when the mute is
+    /// indefinite (see `muted`).
+    pub muted_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +102,14 @@ pub struct AddMemberRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetRoleRequest {
     pub role: ChatRole,
+}
+
+/// Mute a member until `expires_at` (Unix ms). A `null` expiry means the mute
+/// is indefinite; use the `DELETE` variant to lift a mute.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MuteMemberRequest {
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

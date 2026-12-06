@@ -18,6 +18,8 @@ distribution endpoints.
 | Chats | 1:1 (many chats per pair), groups, channels, roles, add/remove, leave, ownership transfer |
 | Channels | broadcasts (owner/admin post), public `@username` join, subscriber comments, threaded posts |
 | Guilds | Discord-style servers: named text channels (backed by group chats) and voice channels (roster + WS signalling) |
+| Mutes | per-member mutes in groups/channels and guild-wide text mutes, nullable expiry; self/server voice mute |
+| Guild moderation | kick, ban/unban with nullable expiry and re-entry blocking; voice mute and deafen |
 | Messages | bulk create (idempotent via `client_id`), edit, delete, reply, pin, post replies, comments, cursors |
 | Reactions | exactly 16 emoji, `❤️` normalised to `❤` |
 | Files | streaming upload with size limits, authorized download |
@@ -188,6 +190,22 @@ Guilds are servers that contain **named channels** of two kinds:
 Guild roles reuse `owner`/`admin`/`moderator`/`member`; owner/admin manage
 channels and members, only the owner changes roles, transfers ownership or
 deletes the guild. Roles are mirrored onto every text channel's backing chat.
+
+**Mutes** are per-member with a nullable `expires_at`: `null` means indefinite,
+a timestamp means muted until then. The owner/admin/moderator hierarchy applies
+(you can only mute lower-ranked members, and never yourself). Group and channel
+mutes block sending messages/comments, editing, adding reactions and typing;
+guild mutes are mirrored onto every backing text channel. Voice has a separate
+ephemeral mute (self-mute, or server-mute by a moderator+). Expired mutes are
+ignored at request time and `messenger gc` clears stale rows.
+
+**Kicks and bans.** Admins/owners can kick a member (no ban) or ban them. A ban
+lives in `guild_bans` with a nullable `expires_at` (`null` = indefinite) and
+blocks re-entry via `POST /v1/guilds/{id}/members` until it is lifted or
+expires; `DELETE .../bans/{user_id}` unbans. Admins cannot ban/kick admins and
+the owner is protected. **Voice** also supports deafen (incoming audio) in
+addition to mute: self or server-controlled by a moderator+, independent of
+the text mute.
 
 ## Tests
 
