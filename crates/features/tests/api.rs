@@ -1747,3 +1747,186 @@ async fn comments_are_channel_only() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn refresh_rotation_is_compare_and_swap() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    let user_id = state
+        .store
+        .create_user("alice", "alice", "hash", "Alice", false)
+        .await
+        .unwrap();
+    let device_pk = state
+        .store
+        .upsert_device(user_id, "dev", "dev")
+        .await
+        .unwrap();
+    let session_id = state
+        .store
+        .create_session(user_id, device_pk, "h0", i64::MAX)
+        .await
+        .unwrap();
+
+    // First rotation from the current token succeeds.
+    assert!(
+        state
+            .store
+            .rotate_session(session_id, "h0", "h1", i64::MAX)
+            .await
+            .unwrap()
+    );
+    // A second rotation still presenting h0 must lose the race.
+    assert!(
+        !state
+            .store
+            .rotate_session(session_id, "h0", "h2", i64::MAX)
+            .await
+            .unwrap()
+    );
+    // The winner's token (h1) can still be rotated forward.
+    assert!(
+        state
+            .store
+            .rotate_session(session_id, "h1", "h3", i64::MAX)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn one_time_prekey_is_consumed_once() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    let user_id = state
+        .store
+        .create_user("alice", "alice", "hash", "Alice", false)
+        .await
+        .unwrap();
+    let device_pk = state
+        .store
+        .upsert_device(user_id, "dev", "dev")
+        .await
+        .unwrap();
+    state
+        .store
+        .add_one_time_prekeys(user_id, device_pk, &[(1, "pk1".to_string())])
+        .await
+        .unwrap();
+
+    assert!(
+        state
+            .store
+            .consume_one_time_prekey(user_id, device_pk)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        state
+            .store
+            .consume_one_time_prekey(user_id, device_pk)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn admin_usernames_are_reserved() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        admin_usernames: vec!["root".to_string()],
+        ..Settings::default()
+    };
+    let (router, _state, _dir) = test_app_with(settings).await;
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/auth/register",
+            None,
+            json!({
+                "username": "root",
+                "password": "correct horse battery",
+                "device_id": "root-device",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "reserved name: {body}");
+
+    // A regular, non-reserved name still registers.
+    let _ = register(&router, "alice").await;
+}
+
+#[tokio::test]
+async fn login_is_rate_limited_per_account() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        rate_auth_per_5min: 100,
+        rate_auth_account_per_5min: 2,
+        ..Settings::default()
+    };
+    let (router, _state, _dir) = test_app_with(settings).await;
+    let _ = register(&router, "alice").await;
+
+    // The account bucket (capacity 2) is shared by register + logins, so
+    // repeated guesses against one username are eventually throttled.
+    let mut last = StatusCode::OK;
+    for _ in 0..4 {
+        let (status, _) = call(
+            &router,
+            json_request(
+                "POST",
+                "/v1/auth/login",
+                None,
+                json!({"username": "alice", "password": "wrong password"}),
+            ),
+        )
+        .await;
+        last = status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn soft_delete_purges_reactions_and_blocks() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (_router, state, _dir) = test_app_with(settings).await;
+    let alice = state
+        .store
+        .create_user("alice", "alice", "hash", "Alice", false)
+        .await
+        .unwrap();
+    let bob = state
+        .store
+        .create_user("bob", "bob", "hash", "Bob", false)
+        .await
+        .unwrap();
+
+    state.store.add_reaction(999, alice, "❤").await.unwrap();
+    state.store.block(alice, bob).await.unwrap();
+    state.store.block(bob, alice).await.unwrap();
+    state.store.soft_delete_user(alice).await.unwrap();
+
+    assert!(
+        state
+            .store
+            .reactions_for_message(999)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!state.store.is_blocked_either(alice, bob).await.unwrap());
+}

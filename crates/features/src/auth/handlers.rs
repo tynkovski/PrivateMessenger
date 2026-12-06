@@ -51,6 +51,22 @@ fn check_auth_rate(state: &AppState, ip: Option<IpAddr>) -> Result<()> {
     Ok(())
 }
 
+/// Per-account bucket, so distributed guessing against one username from many
+/// IPs is still bounded (the IP bucket alone does not catch that).
+fn check_auth_account_rate(state: &AppState, account: &str) -> Result<()> {
+    let key = format!("auth-acct:{account}");
+    if !state.limiter.check(
+        &key,
+        state.settings.rate_auth_account_per_5min,
+        Duration::from_secs(300),
+    ) {
+        return Err(AppError::TooManyRequests(
+            "too many authentication attempts, try again later".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_device(device_id: Option<String>, device_name: Option<String>) -> (String, String) {
     let device_id = device_id
         .and_then(|value| {
@@ -109,17 +125,25 @@ async fn register(
     validate_password(&request.password).map_err(AppError::BadRequest)?;
     let display_name = request.display_name.unwrap_or_else(|| username.clone());
     validate_display_name(&display_name).map_err(AppError::BadRequest)?;
+    check_auth_account_rate(&state, &username_lower)?;
 
-    if state.store.user_by_login(&username_lower).await?.is_some() {
-        return Err(AppError::Conflict("username is already taken".to_string()));
-    }
-
-    let password_hash = hash_password_async(request.password).await?;
-    let is_admin = state
+    // Admin usernames are reserved. They are provisioned through
+    // `bootstrap_admin` (DEFAULT_ADMIN_*) or promoted by an existing admin,
+    // never by whoever happens to register the name first.
+    if state
         .settings
         .admin_usernames
         .iter()
-        .any(|name| name == &username_lower);
+        .any(|name| name == &username_lower)
+    {
+        return Err(AppError::Conflict("username is unavailable".to_string()));
+    }
+
+    if state.store.user_by_login(&username_lower).await?.is_some() {
+        return Err(AppError::Conflict("username is unavailable".to_string()));
+    }
+
+    let password_hash = hash_password_async(request.password).await?;
     let user_id = state
         .store
         .create_user(
@@ -127,7 +151,7 @@ async fn register(
             &username_lower,
             &password_hash,
             &display_name,
-            is_admin,
+            false,
         )
         .await?;
     let user = state
@@ -153,6 +177,7 @@ async fn login(
     check_auth_rate(&state, ip)?;
     let (_, username_lower) = normalize_username(&request.username)
         .map_err(|_| AppError::Unauthorized("invalid username or password".to_string()))?;
+    check_auth_account_rate(&state, &username_lower)?;
     let user = match state.store.user_by_login(&username_lower).await? {
         Some(user) => user,
         None => {
@@ -238,10 +263,32 @@ async fn refresh(
 
     let new_refresh = random_token();
     let expires_at = now + state.settings.refresh_ttl * 1000;
-    state
+    let rotated = state
         .store
-        .rotate_session(session.id, &hash_token(&new_refresh), expires_at)
+        .rotate_session(
+            session.id,
+            &refresh_hash,
+            &hash_token(&new_refresh),
+            expires_at,
+        )
         .await?;
+    if !rotated {
+        // Another request rotated this token between our lookup and the write.
+        // Treat it as reuse: revoke the session and drop its live sockets.
+        state
+            .store
+            .revoke_session(session.user_id, session.id)
+            .await?;
+        state
+            .hub
+            .close_session(session.id, 1001, "refresh token reuse detected");
+        tracing::warn!(
+            session_id = session.id,
+            user_id = session.user_id,
+            "concurrent refresh token use detected; session revoked"
+        );
+        return Err(AppError::Unauthorized("invalid refresh token".to_string()));
+    }
     let access_token = sign_access(&state.settings, user.id, session.id, session.device_pk)?;
 
     Ok(Json(AuthResponse {

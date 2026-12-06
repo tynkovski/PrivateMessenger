@@ -140,8 +140,21 @@ async fn resolve_envelopes(
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
-    // One membership query for the whole batch.
+    // One membership query and one device query for the whole batch, instead of
+    // a lookup per envelope.
     let members: HashSet<i64> = state.store.member_ids(chat_id).await?.into_iter().collect();
+    let recipient_ids: Vec<i64> = inputs
+        .iter()
+        .map(|input| input.recipient_user_id)
+        .filter(|user_id| members.contains(user_id))
+        .collect();
+    let device_map: HashMap<(i64, String), i64> = state
+        .store
+        .device_pks_for_users(&recipient_ids)
+        .await?
+        .into_iter()
+        .map(|(user_id, device_id, device_pk)| ((user_id, device_id), device_pk))
+        .collect();
     let mut seen: HashSet<(i64, String)> = HashSet::new();
     let mut records = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -161,10 +174,8 @@ async fn resolve_envelopes(
                 "duplicate envelope for a device".to_string(),
             ));
         }
-        let device_pk = state
-            .store
-            .device_pk(input.recipient_user_id, &input.device_id)
-            .await?
+        let device_pk = *device_map
+            .get(&(input.recipient_user_id, input.device_id.clone()))
             .ok_or_else(|| AppError::NotFound("recipient device not found".to_string()))?;
         records.push(MessageEnvelopeRecord {
             recipient_user_id: input.recipient_user_id,

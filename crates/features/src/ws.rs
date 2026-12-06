@@ -166,9 +166,11 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
         match message {
             Ok(Message::Text(text)) => {
                 if let Err(error) = handle_frame(&state, &auth, text.as_str()).await {
+                    // Use the client-safe message so internal/store details are
+                    // never leaked over the socket (matching the HTTP path).
                     state.hub.send_to(
                         auth.user.id,
-                        &events::error(error.code(), &error.to_string()),
+                        &events::error(error.code(), &error.client_message()),
                     );
                 }
             }

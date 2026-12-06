@@ -238,11 +238,15 @@ This is a backend MVP, not an audited product.
 - Prekeys are rate-limited per requester/target (default 30/hour) to bound
   one-time-prekey exhaustion. Device key endpoints require a shared chat,
   and sender keys are bound to the requesting session's device.
-- Refresh tokens are rotated; replaying a rotated-away token revokes the whole
-  session (reuse detection).
+- Refresh tokens are rotated atomically (compare-and-swap); replaying a
+  rotated-away token, or racing two refreshes with the same token, revokes the
+  whole session (reuse detection).
 - The bootstrap admin is only created when the account is absent; an existing
   account is never silently promoted unless `BOOTSTRAP_FORCE_PROMOTE=true` is
-  set explicitly. Deleting a user keeps their login reserved.
+  set explicitly. `ADMIN_USERNAMES` entries are **reserved** names, not
+  auto-promotions: `/v1/auth/register` rejects them, and admin rights are granted
+  only via the bootstrap account or `PUT /v1/admin/users/{id}/admin`. Deleting a
+  user keeps their login reserved.
 - New group members see only messages created after they joined; reactions,
   pins, replies, ack, edit and delete on older messages return `404`.
 - Blocking prevents both direct chats and adding a user to a group.
@@ -256,6 +260,11 @@ This is a backend MVP, not an audited product.
   metadata, authorised by a hashed unidentified access key, and validated by
   recipients through an Ed25519 sender-certificate chain. See
   [docs/api.md](docs/api.md#sealed-sender).
+- Sealed delivery is bounded per recipient device
+  (`MAX_SEALED_PENDING_PER_DEVICE`) and acknowledgements are rate-limited, so
+  an anonymous sender cannot exhaust a recipient's storage.
+- `/v1/auth/*` requests are body-capped and rate-limited per account as well as
+  per IP, which also bounds distributed password guessing against one username.
 - Multi-device delivery: every message carries a separate ciphertext per
   recipient device (`envelopes` in the message API). History, pending queue and
   acknowledgements are resolved per device, and WebSocket frames are delivered

@@ -53,6 +53,28 @@ impl Store {
             .await?)
     }
 
+    /// Resolves `(user_id, device_id)` pairs for many users in a single query.
+    /// Used to validate a batch of message envelopes without a query per envelope.
+    pub async fn device_pks_for_users(
+        &self,
+        user_ids: &[i64],
+    ) -> Result<Vec<(i64, String, i64)>, StoreError> {
+        let mut unique: Vec<i64> = user_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = crate::placeholders(unique.len());
+        let query = format!("SELECT user_id, device_id, id FROM devices WHERE user_id IN ({list})");
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, (i64, String, i64)>(&sql);
+        for id in unique {
+            statement = statement.bind(id);
+        }
+        Ok(statement.fetch_all(&self.pool).await?)
+    }
+
     /// All devices of a user, with a flag telling whether each has published
     /// E2EE keys. Unlike `device_keys_for_user`, this lists devices even before
     /// they have keys, so clients can show and manage the full device roster.
@@ -198,26 +220,32 @@ impl Store {
             .await?)
     }
 
+    /// Rotates the refresh token with a compare-and-swap: the update only
+    /// applies when `expected_hash` is still the stored token. The old hash is
+    /// remembered (column RHS reads the pre-update value) so a later replay can
+    /// be detected. Returns `false` when another request already rotated, which
+    /// callers must treat as refresh-token reuse.
     pub async fn rotate_session(
         &self,
         id: i64,
+        expected_hash: &str,
         refresh_hash: &str,
         expires_at: i64,
-    ) -> Result<(), StoreError> {
-        // Remember the old hash (column RHS reads the pre-update value) so a
-        // replay of it can be detected later.
+    ) -> Result<bool, StoreError> {
         let sql = self.sql(
             "UPDATE sessions SET prev_refresh_hash = refresh_hash, refresh_hash = ?, \
-             expires_at = ?, rotated_at = ? WHERE id = ?",
+             expires_at = ?, rotated_at = ? WHERE id = ? AND refresh_hash = ? \
+             AND revoked_at IS NULL",
         );
-        sqlx::query(&sql)
+        let result = sqlx::query(&sql)
             .bind(refresh_hash.to_string())
             .bind(expires_at)
             .bind(now())
             .bind(id)
+            .bind(expected_hash.to_string())
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn revoke_session(&self, user_id: i64, id: i64) -> Result<(), StoreError> {

@@ -11,12 +11,8 @@ use messenger_store::Store;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn test_app() -> (axum::Router, tempfile::TempDir) {
+async fn test_app_with(mut settings: Settings) -> (axum::Router, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
-    let mut settings = Settings {
-        secret_key: "test-secret".to_string(),
-        ..Settings::default()
-    };
     settings.database_url = "sqlite::memory:".to_string();
     settings.upload_dir = directory.path().join("uploads");
     settings.cert_dir = directory.path().join("certs");
@@ -26,6 +22,14 @@ async fn test_app() -> (axum::Router, tempfile::TempDir) {
     let state = AppState::new(store, settings);
     let router = messenger_features::build(state);
     (router, directory)
+}
+
+async fn test_app() -> (axum::Router, tempfile::TempDir) {
+    test_app_with(Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    })
+    .await
 }
 
 async fn call(router: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -280,4 +284,48 @@ async fn sender_certificate_verifies_against_root_key() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decode(body["root_public_key"].as_str().unwrap()), root);
+}
+
+#[tokio::test]
+async fn sealed_queue_is_bounded_per_device() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        max_sealed_pending_per_device: 1,
+        ..Settings::default()
+    };
+    let (router, _dir) = test_app_with(settings).await;
+    let (_alice, _alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let access_key = base64_of(32, 7);
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            "/v1/sealed/access-key",
+            Some(&bob),
+            json!({"access_key": access_key}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let send = |client_id: &str| {
+        json_request(
+            "POST",
+            "/v1/sealed/messages",
+            None,
+            json!({
+                "recipient_user_id": bob_id,
+                "access_key": access_key.clone(),
+                "envelopes": [{"device_id": "bob-device", "client_id": client_id, "ciphertext": base64_of(8, 1)}],
+            }),
+        )
+    };
+
+    let (status, body) = call(&router, send("c1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "first envelope: {body}");
+
+    let (status, body) = call(&router, send("c2")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "queue full: {body}");
 }

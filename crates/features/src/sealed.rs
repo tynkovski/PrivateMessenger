@@ -126,10 +126,11 @@ pub async fn delete_access_key(State(state): State<AppState>, auth: Auth) -> Res
 }
 
 /// The long-term root key clients pin to verify sender-certificate chains.
-pub async fn root_key(State(state): State<AppState>) -> Json<RootKeyResponse> {
-    Json(RootKeyResponse {
+pub async fn root_key(State(state): State<AppState>) -> Result<Json<RootKeyResponse>> {
+    ensure_enabled(&state)?;
+    Ok(Json(RootKeyResponse {
         root_public_key: STANDARD.encode(state.sealed.root_public_key()),
-    })
+    }))
 }
 
 /// Mints a short-lived sender certificate bound to the caller's device and
@@ -212,17 +213,20 @@ pub async fn send(
         .filter(|user| !user.is_deleted() && !user.is_suspended(now))
         .ok_or_else(|| AppError::NotFound("recipient not found".to_string()))?;
 
+    // Unify "no access key published" and "wrong key" into one response so the
+    // endpoint does not reveal whether a recipient has sealed delivery enabled.
     let stored_hash = state
         .store
         .unidentified_access_key_hash(recipient.id)
-        .await?
-        .ok_or_else(|| {
-            AppError::Forbidden("recipient has not enabled sealed sender".to_string())
-        })?;
+        .await?;
     let access_key = decode_access_key(&request.access_key)?;
-    if !verify_access_key(&stored_hash, &access_key) {
+    let authorized = stored_hash
+        .as_deref()
+        .map(|hash| verify_access_key(hash, &access_key))
+        .unwrap_or(false);
+    if !authorized {
         return Err(AppError::Forbidden(
-            "invalid unidentified access key".to_string(),
+            "invalid sealed sender credentials".to_string(),
         ));
     }
 
@@ -251,6 +255,27 @@ pub async fn send(
                 .unwrap_or_else(|| SEALED_CONTENT_TYPE.to_string()),
             ciphertext: envelope.ciphertext.clone(),
         });
+    }
+
+    // Bound the per-device queue so an anonymous sender cannot exhaust the
+    // recipient's storage. Each request adds at most MAX_SEALED_ENVELOPES_PER_SEND
+    // rows, so checking before insert keeps the queue near the cap.
+    let cap = state.settings.max_sealed_pending_per_device;
+    if cap > 0 {
+        let mut checked = HashSet::new();
+        for insert in &inserts {
+            if checked.insert(insert.recipient_device_pk) {
+                let pending = state
+                    .store
+                    .count_pending_sealed_messages(insert.recipient_device_pk)
+                    .await?;
+                if pending >= cap {
+                    return Err(AppError::TooManyRequests(
+                        "recipient sealed mailbox is full".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     let outcomes = state
@@ -321,6 +346,11 @@ pub async fn ack(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     ensure_enabled(&state)?;
+    state.check_rate(
+        &format!("sealed:ack:{}", auth.user.id),
+        state.settings.rate_e2ee_per_min,
+        Duration::from_secs(60),
+    )?;
     let acknowledged = state.store.ack_sealed_message(id, auth.device_pk).await?;
     if !acknowledged {
         return Err(AppError::NotFound("sealed message not found".to_string()));

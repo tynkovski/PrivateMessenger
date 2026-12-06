@@ -74,6 +74,12 @@ impl AppError {
         }
     }
 
+    /// Client-safe message for non-HTTP paths (e.g. WebSocket frames). Masks
+    /// internal/store details exactly like HTTP responses do.
+    pub fn client_message(&self) -> String {
+        self.public_message()
+    }
+
     pub fn internal(context: impl std::fmt::Display) -> Self {
         AppError::Internal(context.to_string())
     }
@@ -95,5 +101,26 @@ impl IntoResponse for AppError {
             })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_message_masks_internal_errors() {
+        assert_eq!(
+            AppError::Internal("db exploded".to_string()).client_message(),
+            "internal server error"
+        );
+        assert_eq!(
+            AppError::Store(StoreError::NotFound).client_message(),
+            "internal server error"
+        );
+        assert_eq!(
+            AppError::BadRequest("bad input".to_string()).client_message(),
+            "bad input"
+        );
     }
 }

@@ -143,6 +143,21 @@ impl Store {
             .await?)
     }
 
+    /// Number of envelopes still queued (undelivered) for a device.
+    pub async fn count_pending_sealed_messages(
+        &self,
+        recipient_device_pk: i64,
+    ) -> Result<i64, StoreError> {
+        let sql = self.sql(
+            "SELECT COUNT(*) FROM sealed_messages \
+             WHERE recipient_device_pk = ? AND delivered_at IS NULL",
+        );
+        Ok(sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+            .bind(recipient_device_pk)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Marks an envelope delivered. Returns `true` when the message exists for
     /// this device (whether or not it had already been acknowledged), so a
     /// duplicate ack stays idempotent.

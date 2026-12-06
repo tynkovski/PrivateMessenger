@@ -43,6 +43,7 @@ pub struct Settings {
     pub http_timeout_secs: u64,
     pub rate_ip_per_min: u32,
     pub rate_auth_per_5min: u32,
+    pub rate_auth_account_per_5min: u32,
     pub rate_write_per_min: u32,
     pub rate_bundle_per_hour: u32,
     pub rate_e2ee_per_min: u32,
@@ -50,6 +51,7 @@ pub struct Settings {
     pub rate_chat_create_per_hour: u32,
     pub rate_avatar_per_hour: u32,
     pub rate_sealed_per_min: u32,
+    pub max_sealed_pending_per_device: i64,
     pub sealed_sender_enabled: bool,
     pub sealed_sender_cert_ttl_secs: i64,
     pub sealed_server_cert_ttl_secs: i64,
@@ -98,6 +100,7 @@ impl Default for Settings {
             http_timeout_secs: 30,
             rate_ip_per_min: 600,
             rate_auth_per_5min: 20,
+            rate_auth_account_per_5min: 20,
             rate_write_per_min: 120,
             rate_bundle_per_hour: 30,
             rate_e2ee_per_min: 120,
@@ -105,6 +108,7 @@ impl Default for Settings {
             rate_chat_create_per_hour: 30,
             rate_avatar_per_hour: 10,
             rate_sealed_per_min: 120,
+            max_sealed_pending_per_device: 10_000,
             sealed_sender_enabled: true,
             sealed_sender_cert_ttl_secs: 86_400,
             sealed_server_cert_ttl_secs: 31_536_000,
@@ -195,6 +199,10 @@ impl Settings {
         settings.rate_ip_per_min = parse_number("RATE_LIMIT_IP_PER_MIN", settings.rate_ip_per_min)?;
         settings.rate_auth_per_5min =
             parse_number("RATE_LIMIT_AUTH_PER_5MIN", settings.rate_auth_per_5min)?;
+        settings.rate_auth_account_per_5min = parse_number(
+            "RATE_LIMIT_AUTH_ACCOUNT_PER_5MIN",
+            settings.rate_auth_account_per_5min,
+        )?;
         settings.rate_write_per_min =
             parse_number("RATE_LIMIT_WRITE_PER_MIN", settings.rate_write_per_min)?;
         settings.rate_bundle_per_hour =
@@ -215,6 +223,10 @@ impl Settings {
             parse_number("RATE_LIMIT_SEALED_PER_MIN", settings.rate_sealed_per_min)?;
         settings.sealed_sender_enabled =
             parse_bool("SEALED_SENDER_ENABLED", settings.sealed_sender_enabled)?;
+        settings.max_sealed_pending_per_device = parse_number(
+            "MAX_SEALED_PENDING_PER_DEVICE",
+            settings.max_sealed_pending_per_device,
+        )?;
         settings.sealed_sender_cert_ttl_secs = parse_number(
             "SEALED_SENDER_CERT_TTL_SECONDS",
             settings.sealed_sender_cert_ttl_secs,

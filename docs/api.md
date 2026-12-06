@@ -840,7 +840,9 @@ Requires `is_admin=true`. The bootstrap admin is created from
 `DEFAULT_ADMIN_USERNAME` / `DEFAULT_ADMIN_PASSWORD` **only when no such account
 exists**; an existing account is never silently promoted (set
 `BOOTSTRAP_FORCE_PROMOTE=true` to opt in). Names listed in `ADMIN_USERNAMES`
-are admins from registration.
+are **reserved**: `/v1/auth/register` rejects them, and admin rights are granted
+only through the bootstrap account or `PUT /v1/admin/users/{id}/admin` — never
+by whoever registers the name first.
 
 | Method | Path | Body | Description |
 |---|---|---|---|

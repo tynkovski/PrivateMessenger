@@ -174,10 +174,18 @@ impl Store {
             "DELETE FROM one_time_prekeys WHERE user_id = ?",
             "DELETE FROM devices WHERE user_id = ?",
             "DELETE FROM chat_members WHERE user_id = ?",
+            "DELETE FROM guild_members WHERE user_id = ?",
+            "DELETE FROM reactions WHERE user_id = ?",
         ] {
             let sql = self.sql(statement);
             sqlx::query(&sql).bind(id).execute(&mut *tx).await?;
         }
+        let blocks = self.sql("DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?");
+        sqlx::query(&blocks)
+            .bind(id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let distributions = self.sql(
             "DELETE FROM sender_key_distributions \
              WHERE sender_user_id = ? OR recipient_user_id = ?",

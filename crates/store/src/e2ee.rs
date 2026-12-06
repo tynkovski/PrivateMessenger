@@ -103,35 +103,28 @@ impl Store {
             .await?)
     }
 
-    /// Pops one one-time prekey. The row is deleted so it cannot be reused.
+    /// Pops one one-time prekey atomically. `DELETE ... RETURNING` removes the
+    /// row in a single statement, so two concurrent bundle fetches can never be
+    /// handed the same key (the loser gets `None`).
     pub async fn consume_one_time_prekey(
         &self,
         user_id: i64,
         device_pk: i64,
     ) -> Result<Option<PreKeyRow>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let select = self.sql(
-            "SELECT key_id, public_key FROM one_time_prekeys \
-             WHERE user_id = ? AND device_pk = ? ORDER BY key_id ASC LIMIT 1",
+        let sql = self.sql(
+            "DELETE FROM one_time_prekeys \
+             WHERE user_id = ? AND device_pk = ? AND key_id = ( \
+                 SELECT key_id FROM one_time_prekeys \
+                 WHERE user_id = ? AND device_pk = ? ORDER BY key_id ASC LIMIT 1 \
+             ) RETURNING key_id, public_key",
         );
-        let prekey = sqlx::query_as::<sqlx::Any, PreKeyRow>(&select)
+        Ok(sqlx::query_as::<sqlx::Any, PreKeyRow>(&sql)
             .bind(user_id)
             .bind(device_pk)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(prekey) = &prekey {
-            let delete = self.sql(
-                "DELETE FROM one_time_prekeys WHERE user_id = ? AND device_pk = ? AND key_id = ?",
-            );
-            sqlx::query(&delete)
-                .bind(user_id)
-                .bind(device_pk)
-                .bind(prekey.key_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(prekey)
+            .bind(user_id)
+            .bind(device_pk)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// Number of unused one-time prekeys this device still has.
