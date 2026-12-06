@@ -180,6 +180,10 @@ async fn handle_socket(state: AppState, auth: Auth, socket: WebSocket) {
 
     state.hub.unregister(auth.user.id, connection_id);
     writer.abort();
+    // A user who drops offline leaves every guild voice channel.
+    if !state.hub.is_online(auth.user.id) {
+        let _ = crate::guilds::clear_voice_for_user(&state, auth.user.id).await;
+    }
 }
 
 async fn handle_frame(state: &AppState, auth: &Auth, text: &str) -> Result<()> {
@@ -251,9 +255,11 @@ async fn handle_frame(state: &AppState, auth: &Auth, text: &str) -> Result<()> {
                 .await?
                 .filter(|user| !user.is_deleted())
                 .ok_or_else(|| AppError::NotFound("user not found".to_string()))?;
-            if !state.store.share_chat(auth.user.id, to_user_id).await? {
+            if !state.store.share_chat(auth.user.id, to_user_id).await?
+                && !state.store.share_guild(auth.user.id, to_user_id).await?
+            {
                 return Err(AppError::Forbidden(
-                    "call signalling requires a shared chat".to_string(),
+                    "call signalling requires a shared chat or guild".to_string(),
                 ));
             }
             let mut frame = value.clone();

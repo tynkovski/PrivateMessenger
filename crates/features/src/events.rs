@@ -5,12 +5,22 @@
 
 use crate::error::Result;
 use crate::state::AppState;
-use messenger_api::{MemberDto, MessageDto, ReactionDto, SealedMessageDto};
+use messenger_api::{
+    GuildChannelDto, GuildDto, GuildMemberDto, MemberDto, MessageDto, ReactionDto,
+    SealedMessageDto, VoiceParticipantDto,
+};
 use serde_json::{Value, json};
 
 /// Sends a frame to every member of a chat.
 pub async fn broadcast_chat(state: &AppState, chat_id: i64, frame: Value) -> Result<()> {
     let members = state.store.member_ids(chat_id).await?;
+    state.hub.broadcast(&members, &frame);
+    Ok(())
+}
+
+/// Sends a frame to every member of a guild.
+pub async fn broadcast_guild(state: &AppState, guild_id: i64, frame: Value) -> Result<()> {
+    let members = state.store.guild_member_ids(guild_id).await?;
     state.hub.broadcast(&members, &frame);
     Ok(())
 }
@@ -35,6 +45,12 @@ pub fn message_new_single(message: &MessageDto) -> Value {
 
 pub fn message_edited(message: &MessageDto) -> Value {
     json!({"type": "message.edited", "message": message})
+}
+
+/// A new comment on a channel post. Clients that only handle `message.new` can
+/// still process it, since the payload shape is identical.
+pub fn comment_new(message: &MessageDto) -> Value {
+    json!({"type": "comment.new", "message": message})
 }
 
 pub fn message_deleted(chat_id: i64, message_id: i64) -> Value {
@@ -73,19 +89,39 @@ pub fn sealed_new(message: &SealedMessageDto) -> Value {
 
 // ---------- chats ----------
 
-pub fn chat_created(id: i64, kind: &str, title: &str, owner_id: i64) -> Value {
+pub fn chat_created(
+    id: i64,
+    kind: &str,
+    title: &str,
+    owner_id: i64,
+    username: Option<&str>,
+) -> Value {
     json!({
         "type": "chat.new",
-        "chat": {"id": id, "kind": kind, "title": title, "owner_id": owner_id},
+        "chat": {
+            "id": id,
+            "kind": kind,
+            "title": title,
+            "owner_id": owner_id,
+            "username": username,
+        },
     })
 }
 
-pub fn chat_updated(chat_id: i64, title: &str, avatar_id: Option<i64>) -> Value {
+pub fn chat_updated(
+    chat_id: i64,
+    title: &str,
+    avatar_id: Option<i64>,
+    username: Option<&str>,
+    comments_enabled: bool,
+) -> Value {
     json!({
         "type": "chat.updated",
         "chat_id": chat_id,
         "title": title,
         "avatar_id": avatar_id,
+        "username": username,
+        "comments_enabled": comments_enabled,
     })
 }
 
@@ -123,6 +159,97 @@ pub fn chat_ownership_transferred(chat_id: i64, owner_id: i64) -> Value {
         "type": "chat.ownership_transferred",
         "chat_id": chat_id,
         "owner_id": owner_id,
+    })
+}
+
+// ---------- guilds ----------
+
+pub fn guild_created(guild: &GuildDto) -> Value {
+    json!({"type": "guild.created", "guild": guild})
+}
+
+pub fn guild_updated(guild_id: i64, name: &str) -> Value {
+    json!({"type": "guild.updated", "guild_id": guild_id, "name": name})
+}
+
+pub fn guild_deleted(guild_id: i64) -> Value {
+    json!({"type": "guild.deleted", "guild_id": guild_id})
+}
+
+pub fn guild_member_added(guild_id: i64, member: &GuildMemberDto) -> Value {
+    json!({
+        "type": "guild.member_added",
+        "guild_id": guild_id,
+        "member": member,
+    })
+}
+
+pub fn guild_member_removed(guild_id: i64, user_id: i64) -> Value {
+    json!({
+        "type": "guild.member_removed",
+        "guild_id": guild_id,
+        "user_id": user_id,
+    })
+}
+
+pub fn guild_role_changed(guild_id: i64, user_id: i64, role: &str) -> Value {
+    json!({
+        "type": "guild.role_changed",
+        "guild_id": guild_id,
+        "user_id": user_id,
+        "role": role,
+    })
+}
+
+pub fn guild_ownership_transferred(guild_id: i64, owner_id: i64) -> Value {
+    json!({
+        "type": "guild.ownership_transferred",
+        "guild_id": guild_id,
+        "owner_id": owner_id,
+    })
+}
+
+pub fn guild_channel_created(guild_id: i64, channel: &GuildChannelDto) -> Value {
+    json!({
+        "type": "guild.channel_created",
+        "guild_id": guild_id,
+        "channel": channel,
+    })
+}
+
+pub fn guild_channel_updated(guild_id: i64, channel: &GuildChannelDto) -> Value {
+    json!({
+        "type": "guild.channel_updated",
+        "guild_id": guild_id,
+        "channel": channel,
+    })
+}
+
+pub fn guild_channel_deleted(guild_id: i64, channel_id: i64) -> Value {
+    json!({
+        "type": "guild.channel_deleted",
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+    })
+}
+
+// ---------- guild voice ----------
+
+pub fn voice_joined(guild_id: i64, channel_id: i64, participant: &VoiceParticipantDto) -> Value {
+    json!({
+        "type": "voice.joined",
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "participant": participant,
+    })
+}
+
+pub fn voice_left(guild_id: i64, channel_id: i64, user_id: i64) -> Value {
+    json!({
+        "type": "voice.left",
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "user_id": user_id,
     })
 }
 

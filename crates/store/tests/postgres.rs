@@ -25,7 +25,7 @@ async fn postgres_round_trip() {
     assert!(user_id > 0);
 
     let chat_id = store
-        .create_chat("group", "Postgres chat", user_id, &[])
+        .create_chat("group", "Postgres chat", user_id, &[], None, false)
         .await
         .expect("create chat");
     let device_pk = store
@@ -37,6 +37,7 @@ async fn postgres_round_trip() {
         content_type: "text".to_string(),
         sender_key_id: None,
         reply_to: None,
+        comment_on: None,
         attachment_ids: vec![],
         envelopes: vec![MessageEnvelopeRecord {
             recipient_user_id: user_id,

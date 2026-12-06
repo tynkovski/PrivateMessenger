@@ -17,30 +17,38 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/v1/calls/turn-credentials", get(turn_credentials))
 }
 
-pub async fn turn_credentials(
-    State(state): State<AppState>,
-    auth: Auth,
-) -> Result<Json<TurnCredentialsDto>> {
-    let secret = state
-        .settings
+/// Builds coturn REST credentials for a user. Shared by the call endpoint and
+/// guild voice-channel joins.
+pub(crate) fn turn_credentials_for(
+    settings: &crate::settings::Settings,
+    user_id: i64,
+) -> Result<TurnCredentialsDto> {
+    let secret = settings
         .turn_secret
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::Unavailable("TURN is not configured".to_string()))?;
-    if state.settings.turn_urls.is_empty() {
+    if settings.turn_urls.is_empty() {
         return Err(AppError::Unavailable("TURN is not configured".to_string()));
     }
-    let ttl = state.settings.turn_ttl.max(60);
+    let ttl = settings.turn_ttl.max(60);
     let expiry = now_ms() / 1000 + ttl;
-    let username = format!("{expiry}:{}", auth.user.id);
+    let username = format!("{expiry}:{user_id}");
     let mut mac = Hmac::<Sha1>::new_from_slice(secret.as_bytes())
         .map_err(|error| AppError::internal(format!("invalid TURN secret: {error}")))?;
     mac.update(username.as_bytes());
     let credential = STANDARD.encode(mac.finalize().into_bytes());
-    Ok(Json(TurnCredentialsDto {
-        urls: state.settings.turn_urls.clone(),
+    Ok(TurnCredentialsDto {
+        urls: settings.turn_urls.clone(),
         username,
         credential,
         ttl,
-    }))
+    })
+}
+
+pub async fn turn_credentials(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<TurnCredentialsDto>> {
+    Ok(Json(turn_credentials_for(&state.settings, auth.user.id)?))
 }

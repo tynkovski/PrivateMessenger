@@ -1,7 +1,7 @@
 //! Chat lifecycle, membership and role management.
 
 use crate::auth::Auth;
-use crate::convert::{chat_detail_dto, chat_list_dto, member_dto};
+use crate::convert::{channel_info_dto, chat_detail_dto, chat_list_dto, member_dto};
 use crate::error::{AppError, Result};
 use crate::events::{self, broadcast_chat};
 use crate::render::{render_last_message, render_messages};
@@ -11,11 +11,12 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use messenger_api::{
-    AddMemberRequest, ChatDetailDto, ChatDto, CreateChatRequest, ListChatsQuery, MemberDto,
-    SetRoleRequest, TransferOwnershipRequest, UpdateChatRequest,
+    AddMemberRequest, ChannelInfoDto, ChatDetailDto, ChatDto, CreateChatRequest, ListChatsQuery,
+    MemberDto, SetRoleRequest, TransferOwnershipRequest, UpdateChatRequest,
 };
 use messenger_domain::{
-    ChatKind, ChatRole, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, clamp_limit, validate_chat_title,
+    ChatKind, ChatRole, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, clamp_limit, normalize_username,
+    validate_chat_title,
 };
 use messenger_store::{ChatRow, MemberOnlyRow};
 use std::collections::HashMap;
@@ -33,6 +34,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/chats/{id}/members/{user_id}/role", put(set_role))
         .route("/v1/chats/{id}/leave", post(leave))
         .route("/v1/chats/{id}/transfer", post(transfer))
+        // Public channels are discoverable and joinable by @username.
+        .route("/v1/channels/{username}", get(channel_info))
+        .route("/v1/channels/{username}/join", post(join_channel))
 }
 
 pub(crate) async fn load_chat(state: &AppState, chat_id: i64) -> Result<ChatRow> {
@@ -57,8 +61,19 @@ pub(crate) async fn require_member(
         .ok_or_else(|| AppError::NotFound("chat not found".to_string()))
 }
 
+/// Guild text channels are backed by a chat row, but their title, membership
+/// and lifecycle are owned by the guild endpoints.
+fn ensure_not_guild_managed(chat: &ChatRow) -> Result<()> {
+    if chat.is_guild_managed() {
+        return Err(AppError::Forbidden(
+            "this chat is a guild text channel; manage it through the guild API".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn history_since(chat: &ChatRow, member: &MemberOnlyRow) -> Option<i64> {
-    if chat.kind() == ChatKind::Group {
+    if chat.kind().limits_history_to_join() {
         Some(member.joined_at)
     } else {
         None
@@ -104,6 +119,18 @@ pub async fn create(
     member_ids.dedup();
     member_ids.retain(|id| *id != auth.user.id);
 
+    // Public @username is channel-only. Empty input means "no username".
+    let requested_username = request
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if requested_username.is_some() && !request.kind.is_channel() {
+        return Err(AppError::BadRequest(
+            "only channels can have a public username".to_string(),
+        ));
+    }
+
     let title = match request.kind {
         ChatKind::Direct => {
             if member_ids.len() != 1 {
@@ -128,12 +155,12 @@ pub async fn create(
             }
             String::new()
         }
-        ChatKind::Group => {
+        ChatKind::Group | ChatKind::Channel => {
             let title = request.title.unwrap_or_default().trim().to_string();
             validate_chat_title(&title, true).map_err(AppError::BadRequest)?;
             if member_ids.len() as i64 + 1 > state.settings.max_group_members {
                 return Err(AppError::BadRequest(format!(
-                    "a group can have at most {} members",
+                    "a chat can have at most {} members",
                     state.settings.max_group_members
                 )));
             }
@@ -144,11 +171,11 @@ pub async fn create(
                     .await?
                     .filter(|user| !user.is_deleted())
                     .ok_or_else(|| AppError::NotFound(format!("user {id} not found")))?;
-                // Blocking prevents adding the user to a group, mirroring the
-                // direct-chat and add-member paths.
+                // Blocking prevents adding the user to a group or channel,
+                // mirroring the direct-chat and add-member paths.
                 if state.store.is_blocked_either(auth.user.id, *id).await? {
                     return Err(AppError::Forbidden(format!(
-                        "cannot add user {id} to a group"
+                        "cannot add user {id} to this chat"
                     )));
                 }
             }
@@ -156,9 +183,30 @@ pub async fn create(
         }
     };
 
+    let username = match requested_username {
+        Some(raw) => {
+            let (_, lower) = normalize_username(raw).map_err(AppError::BadRequest)?;
+            if state.store.chat_by_username(&lower).await?.is_some() {
+                return Err(AppError::Conflict(
+                    "this username is already taken".to_string(),
+                ));
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+    let comments_enabled = request.kind.is_channel() && request.comments_enabled.unwrap_or(true);
+
     let chat_id = state
         .store
-        .create_chat(request.kind.as_str(), &title, auth.user.id, &member_ids)
+        .create_chat(
+            request.kind.as_str(),
+            &title,
+            auth.user.id,
+            &member_ids,
+            username.as_deref(),
+            comments_enabled,
+        )
         .await?;
     let chat = load_chat(&state, chat_id).await?;
     let response = detail_for(
@@ -173,7 +221,13 @@ pub async fn create(
     broadcast_chat(
         &state,
         chat_id,
-        events::chat_created(chat.id, &chat.kind, &chat.title, chat.owner_id),
+        events::chat_created(
+            chat.id,
+            &chat.kind,
+            &chat.title,
+            chat.owner_id,
+            chat.username.as_deref(),
+        ),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(response)))
@@ -241,11 +295,46 @@ pub async fn update(
         ));
     }
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
 
     if let Some(title) = &request.title {
         let title = title.trim();
-        validate_chat_title(title, chat.kind() == ChatKind::Group).map_err(AppError::BadRequest)?;
+        validate_chat_title(title, chat.kind() != ChatKind::Direct)
+            .map_err(AppError::BadRequest)?;
         state.store.set_chat_title(id, title).await?;
+    }
+
+    let wants_channel_settings = request.username.is_some()
+        || request.clear_username == Some(true)
+        || request.comments_enabled.is_some();
+    if wants_channel_settings && !chat.kind().is_channel() {
+        return Err(AppError::BadRequest(
+            "only channels have a public username or a comments toggle".to_string(),
+        ));
+    }
+    if chat.kind().is_channel() {
+        if request.clear_username == Some(true) {
+            state.store.set_chat_username(id, None).await?;
+        } else if let Some(raw) = &request.username {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return Err(AppError::BadRequest(
+                    "username must not be empty (use clear_username to remove it)".to_string(),
+                ));
+            }
+            let (_, lower) = normalize_username(raw).map_err(AppError::BadRequest)?;
+            if let Some(existing) = state.store.chat_by_username(&lower).await?
+                && existing.id != id
+            {
+                return Err(AppError::Conflict(
+                    "this username is already taken".to_string(),
+                ));
+            }
+            state.store.set_chat_username(id, Some(&lower)).await?;
+        }
+        if let Some(enabled) = request.comments_enabled {
+            state.store.set_chat_comments(id, enabled).await?;
+        }
     }
 
     if request.clear_avatar == Some(true) {
@@ -268,7 +357,13 @@ pub async fn update(
     broadcast_chat(
         &state,
         id,
-        events::chat_updated(id, &chat.title, chat.avatar_id),
+        events::chat_updated(
+            id,
+            &chat.title,
+            chat.avatar_id,
+            chat.username.as_deref(),
+            chat.comments_enabled(),
+        ),
     )
     .await?;
     let member = require_member(&state, id, auth.user.id).await?;
@@ -293,9 +388,10 @@ pub async fn delete_chat(
 ) -> Result<StatusCode> {
     let member = require_member(&state, id, auth.user.id).await?;
     let chat = load_chat(&state, id).await?;
-    if chat.kind() == ChatKind::Group && !member.role().is_owner() {
+    ensure_not_guild_managed(&chat)?;
+    if chat.kind() != ChatKind::Direct && !member.role().is_owner() {
         return Err(AppError::Forbidden(
-            "only the owner can delete a group".to_string(),
+            "only the owner can delete a group or channel".to_string(),
         ));
     }
     let members = state.store.member_ids(id).await?;
@@ -331,6 +427,7 @@ pub async fn add_member(
         ));
     }
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
     if chat.kind() == ChatKind::Direct {
         return Err(AppError::BadRequest(
             "direct chats cannot gain members; create a new direct chat".to_string(),
@@ -389,6 +486,7 @@ pub async fn remove_member(
         ));
     }
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
     if chat.kind() == ChatKind::Direct {
         return Err(AppError::BadRequest(
             "use leave to exit a direct chat".to_string(),
@@ -426,6 +524,7 @@ pub async fn leave(
 ) -> Result<StatusCode> {
     let member = require_member(&state, id, auth.user.id).await?;
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
     let members = state.store.member_ids(id).await?;
     if chat.kind() == ChatKind::Direct {
         state.store.delete_chat_with_members(id).await?;
@@ -433,7 +532,7 @@ pub async fn leave(
     } else {
         if member.role().is_owner() {
             return Err(AppError::Conflict(
-                "transfer ownership before leaving the group".to_string(),
+                "transfer ownership before leaving this chat".to_string(),
             ));
         }
         state.store.remove_member(id, auth.user.id).await?;
@@ -467,6 +566,7 @@ pub async fn set_role(
         ));
     }
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
     if chat.kind() == ChatKind::Direct {
         return Err(AppError::BadRequest(
             "direct chats do not have roles".to_string(),
@@ -505,6 +605,7 @@ pub async fn transfer(
         ));
     }
     let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
     if chat.kind() == ChatKind::Direct {
         return Err(AppError::BadRequest(
             "direct chats do not have ownership transfers".to_string(),
@@ -526,4 +627,73 @@ pub async fn transfer(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Resolves a public channel by its @username.
+async fn load_public_channel(state: &AppState, username: &str) -> Result<ChatRow> {
+    let lower = username.trim().trim_start_matches('@').to_ascii_lowercase();
+    state
+        .store
+        .chat_by_username(&lower)
+        .await?
+        .filter(|chat| !chat.is_deleted() && chat.kind().is_channel())
+        .ok_or_else(|| AppError::NotFound("channel not found".to_string()))
+}
+
+pub async fn channel_info(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(username): Path<String>,
+) -> Result<Json<ChannelInfoDto>> {
+    let chat = load_public_channel(&state, &username).await?;
+    let member_count = state.store.member_count(chat.id).await?;
+    let is_member = state.store.member(chat.id, auth.user.id).await?.is_some();
+    Ok(Json(channel_info_dto(&chat, member_count, is_member)))
+}
+
+/// Subscribe the caller to a public channel. Idempotent: joining twice returns
+/// the same channel detail.
+pub async fn join_channel(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(username): Path<String>,
+) -> Result<Json<ChatDetailDto>> {
+    let chat = load_public_channel(&state, &username).await?;
+
+    let member = state.store.member(chat.id, auth.user.id).await?;
+    if member.is_none() {
+        if state.store.member_count(chat.id).await? >= state.settings.max_group_members {
+            return Err(AppError::Conflict(format!(
+                "a channel can have at most {} subscribers",
+                state.settings.max_group_members
+            )));
+        }
+        state
+            .store
+            .add_member(chat.id, auth.user.id, ChatRole::Member)
+            .await?;
+        if let Some(added) = state
+            .store
+            .members(chat.id)
+            .await?
+            .into_iter()
+            .find(|row| row.user_id == auth.user.id)
+        {
+            let added = member_dto(&added, 0, state.hub.is_online(added.user_id));
+            broadcast_chat(&state, chat.id, events::chat_member_added(chat.id, &added)).await?;
+        }
+    }
+
+    let member = require_member(&state, chat.id, auth.user.id).await?;
+    let since = history_since(&chat, &member);
+    let response = detail_for(
+        &state,
+        &chat,
+        auth.user.id,
+        member.role(),
+        since,
+        auth.device_pk,
+    )
+    .await?;
+    Ok(Json(response))
 }

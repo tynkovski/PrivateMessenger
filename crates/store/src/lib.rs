@@ -7,6 +7,7 @@
 mod chats;
 mod e2ee;
 mod files;
+mod guilds;
 mod messages;
 mod models;
 mod sealed;

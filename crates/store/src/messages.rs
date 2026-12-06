@@ -30,6 +30,9 @@ pub struct NewMessageRecord {
     pub content_type: String,
     pub sender_key_id: Option<String>,
     pub reply_to: Option<i64>,
+    /// `Some(post_id)` for a comment on a channel post, `None` for a top-level
+    /// message/post.
+    pub comment_on: Option<i64>,
     pub attachment_ids: Vec<i64>,
     /// Per-device ciphertexts. A message must address at least one device.
     pub envelopes: Vec<MessageEnvelopeRecord>,
@@ -49,7 +52,8 @@ impl Store {
     ) -> Result<Vec<InsertOutcome>, StoreError> {
         let insert_sql = self.sql(
             "INSERT INTO messages (chat_id, sender_id, client_id, content_type, \
-             sender_key_id, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             sender_key_id, reply_to, comment_on, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
         );
         let select_sql = self
@@ -85,6 +89,7 @@ impl Store {
                 .bind(message.content_type.clone())
                 .bind(message.sender_key_id.clone())
                 .bind(message.reply_to)
+                .bind(message.comment_on)
                 .bind(created_at)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -207,7 +212,7 @@ impl Store {
     ) -> Result<Vec<MessageRow>, StoreError> {
         // A message is visible to a device only if it was addressed to it.
         let mut query = String::from(
-            "SELECT m.* FROM messages m WHERE m.chat_id = ? \
+            "SELECT m.* FROM messages m WHERE m.chat_id = ? AND m.comment_on IS NULL \
              AND EXISTS (SELECT 1 FROM message_envelopes e \
                  WHERE e.message_id = m.id AND e.recipient_device_pk = ?)",
         );
@@ -257,6 +262,7 @@ impl Store {
              (SELECT m2.chat_id, MAX(m2.id) AS mid FROM messages m2 \
               JOIN chat_members cm ON cm.chat_id = m2.chat_id AND cm.user_id = ? \
               WHERE m2.chat_id IN ({list}) AND m2.deleted_at IS NULL \
+              AND m2.comment_on IS NULL \
               AND m2.created_at >= cm.joined_at \
               AND EXISTS (SELECT 1 FROM message_envelopes e \
                   WHERE e.message_id = m2.id AND e.recipient_device_pk = ?) \
@@ -440,7 +446,7 @@ impl Store {
     ) -> Result<Vec<MessageRow>, StoreError> {
         let mut query = String::from(
             "SELECT m.* FROM messages m WHERE m.chat_id = ? AND m.pinned_at IS NOT NULL \
-             AND m.deleted_at IS NULL \
+             AND m.deleted_at IS NULL AND m.comment_on IS NULL \
              AND EXISTS (SELECT 1 FROM message_envelopes e \
                  WHERE e.message_id = m.id AND e.recipient_device_pk = ?)",
         );
@@ -456,6 +462,75 @@ impl Store {
             statement = statement.bind(value);
         }
         Ok(statement.bind(limit).fetch_all(&self.pool).await?)
+    }
+
+    /// Paginated comments attached to a single top-level post.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn comments_page(
+        &self,
+        chat_id: i64,
+        post_id: i64,
+        limit: i64,
+        before: Option<i64>,
+        after: Option<i64>,
+        since: Option<i64>,
+        device_pk: i64,
+    ) -> Result<Vec<MessageRow>, StoreError> {
+        let mut query = String::from(
+            "SELECT m.* FROM messages m WHERE m.chat_id = ? AND m.comment_on = ? \
+             AND EXISTS (SELECT 1 FROM message_envelopes e \
+                 WHERE e.message_id = m.id AND e.recipient_device_pk = ?)",
+        );
+        let mut binds: Vec<i64> = vec![chat_id, post_id, device_pk];
+        if let Some(since) = since {
+            query.push_str(" AND m.created_at >= ?");
+            binds.push(since);
+        }
+        let descending = after.is_none();
+        if let Some(cursor) = after {
+            query.push_str(" AND m.id > ?");
+            binds.push(cursor);
+        } else if let Some(cursor) = before {
+            query.push_str(" AND m.id < ?");
+            binds.push(cursor);
+        }
+        if descending {
+            query.push_str(" ORDER BY m.id DESC LIMIT ?");
+        } else {
+            query.push_str(" ORDER BY m.id ASC LIMIT ?");
+        }
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, MessageRow>(&sql);
+        for value in binds {
+            statement = statement.bind(value);
+        }
+        let mut rows = statement.bind(limit).fetch_all(&self.pool).await?;
+        if descending {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
+
+    /// Number of (non-deleted) comments per top-level post, keyed by post id.
+    pub async fn comment_counts_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> Result<HashMap<i64, i64>, StoreError> {
+        if post_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = placeholders(post_ids.len());
+        let query = format!(
+            "SELECT comment_on, COUNT(*) FROM messages \
+             WHERE comment_on IN ({list}) AND deleted_at IS NULL GROUP BY comment_on"
+        );
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, (i64, i64)>(&sql);
+        for id in post_ids {
+            statement = statement.bind(*id);
+        }
+        let rows = statement.fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn add_reaction(

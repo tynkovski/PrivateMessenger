@@ -18,6 +18,18 @@ pub struct WsTicket {
     pub expires_at: i64,
 }
 
+/// A user currently connected to a guild voice channel. Keyed by
+/// `(guild_id, user_id)` so a user occupies at most one voice channel per guild.
+#[derive(Clone, Debug)]
+pub struct VoiceParticipant {
+    pub guild_id: i64,
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub device_pk: i64,
+    pub joined_at: i64,
+    pub muted: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
@@ -25,6 +37,8 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub limiter: RateLimiter,
     pub ws_tickets: Arc<DashMap<String, WsTicket>>,
+    /// Ephemeral guild voice-channel rosters.
+    pub voice: Arc<DashMap<(i64, i64), VoiceParticipant>>,
     /// Root/signer keys used to mint sealed-sender certificates.
     pub sealed: Arc<SealedSenderKeys>,
 }
@@ -45,6 +59,7 @@ impl AppState {
             settings: Arc::new(settings),
             limiter: RateLimiter::new(),
             ws_tickets: Arc::new(DashMap::new()),
+            voice: Arc::new(DashMap::new()),
             sealed,
         }
     }

@@ -8,6 +8,7 @@ pub mod e2ee;
 pub mod error;
 pub mod events;
 pub mod files;
+pub mod guilds;
 pub mod messages;
 pub mod meta;
 pub mod moderation;

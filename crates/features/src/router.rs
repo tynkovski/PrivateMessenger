@@ -21,6 +21,7 @@ pub fn build(state: AppState) -> Router {
         .merge(crate::auth::routes())
         .merge(crate::users::routes())
         .merge(crate::chats::routes())
+        .merge(crate::guilds::routes())
         .merge(crate::messages::routes())
         .merge(crate::reactions::routes())
         .merge(crate::files::routes())

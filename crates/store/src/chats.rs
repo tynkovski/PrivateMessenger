@@ -1,7 +1,7 @@
 //! Chat and membership queries.
 
 use crate::models::{ChatListRow, ChatRow, MemberOnlyRow, MemberRow};
-use crate::{Store, StoreError, placeholders};
+use crate::{Store, StoreError, map_db_error, placeholders};
 use messenger_domain::ChatRole;
 
 fn now() -> i64 {
@@ -9,27 +9,33 @@ fn now() -> i64 {
 }
 
 impl Store {
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_chat(
         &self,
         kind: &str,
         title: &str,
         owner_id: i64,
         member_ids: &[i64],
+        username: Option<&str>,
+        comments_enabled: bool,
     ) -> Result<i64, StoreError> {
         let timestamp = now();
         let mut tx = self.pool.begin().await?;
         let sql = self.sql(
-            "INSERT INTO chats (kind, title, owner_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO chats (kind, title, owner_id, username, comments_enabled, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
         );
         let chat_id = sqlx::query_scalar::<sqlx::Any, i64>(&sql)
             .bind(kind.to_string())
             .bind(title.to_string())
             .bind(owner_id)
+            .bind(username.map(|value| value.to_string()))
+            .bind(if comments_enabled { 1_i64 } else { 0_i64 })
             .bind(timestamp)
             .bind(timestamp)
             .fetch_one(&mut *tx)
-            .await?;
+            .await
+            .map_err(map_db_error)?;
 
         let insert_member = self.sql(
             "INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?, ?, ?, ?) \
@@ -62,6 +68,15 @@ impl Store {
         let sql = self.sql("SELECT * FROM chats WHERE id = ? LIMIT 1");
         Ok(sqlx::query_as::<sqlx::Any, ChatRow>(&sql)
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Looks up a public channel by its normalised (lower-case) username.
+    pub async fn chat_by_username(&self, username: &str) -> Result<Option<ChatRow>, StoreError> {
+        let sql = self.sql("SELECT * FROM chats WHERE username = ? LIMIT 1");
+        Ok(sqlx::query_as::<sqlx::Any, ChatRow>(&sql)
+            .bind(username.to_string())
             .fetch_optional(&self.pool)
             .await?)
     }
@@ -260,6 +275,50 @@ impl Store {
         Ok(())
     }
 
+    pub async fn set_chat_username(
+        &self,
+        chat_id: i64,
+        username: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let sql = self.sql("UPDATE chats SET username = ?, updated_at = ? WHERE id = ?");
+        sqlx::query(&sql)
+            .bind(username.map(|value| value.to_string()))
+            .bind(now())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    /// Marks a chat as the backing store of a guild text channel. Managed chats
+    /// are hidden from the chat list and mutated only through the guild API.
+    pub async fn set_chat_guild(
+        &self,
+        chat_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let sql = self.sql("UPDATE chats SET guild_id = ?, updated_at = ? WHERE id = ?");
+        sqlx::query(&sql)
+            .bind(guild_id)
+            .bind(now())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_comments(&self, chat_id: i64, enabled: bool) -> Result<(), StoreError> {
+        let sql = self.sql("UPDATE chats SET comments_enabled = ?, updated_at = ? WHERE id = ?");
+        sqlx::query(&sql)
+            .bind(if enabled { 1_i64 } else { 0_i64 })
+            .bind(now())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn touch_chat(&self, chat_id: i64) -> Result<(), StoreError> {
         let sql = self.sql("UPDATE chats SET updated_at = ? WHERE id = ?");
         sqlx::query(&sql)
@@ -310,12 +369,13 @@ impl Store {
         before_id: i64,
     ) -> Result<Vec<ChatListRow>, StoreError> {
         let sql = self.sql(
-            "SELECT c.id, c.kind, c.title, c.avatar_id, c.owner_id, c.created_at, \
-             c.updated_at, c.deleted_at, cm.role AS role, \
+            "SELECT c.id, c.kind, c.title, c.avatar_id, c.owner_id, c.username, \
+             c.comments_enabled, c.guild_id, c.created_at, c.updated_at, c.deleted_at, \
+             cm.role AS role, \
              (SELECT COUNT(*) FROM chat_members x JOIN users xu ON xu.id = x.user_id \
               WHERE x.chat_id = c.id AND xu.deleted_at IS NULL) AS member_count \
              FROM chats c JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ? \
-             WHERE c.deleted_at IS NULL \
+             WHERE c.deleted_at IS NULL AND c.guild_id IS NULL \
              AND (c.updated_at < ? OR (c.updated_at = ? AND c.id < ?)) \
              ORDER BY c.updated_at DESC, c.id DESC LIMIT ?",
         );

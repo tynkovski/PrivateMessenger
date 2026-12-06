@@ -1,7 +1,7 @@
 //! Message ingest, pagination, edits, pins and delivery acknowledgements.
 
 use crate::auth::Auth;
-use crate::chats::require_member;
+use crate::chats::{load_chat, require_member};
 use crate::error::{AppError, Result};
 use crate::events::{self, broadcast_chat};
 use crate::render::{render_message, render_messages};
@@ -15,11 +15,13 @@ use messenger_api::{
     NewMessage, SendMessagesRequest,
 };
 use messenger_domain::{
-    ChatKind, DEFAULT_PAGE_SIZE, MAX_DEVICE_ID_LEN, MAX_MESSAGE_ENVELOPES, MAX_PAGE_SIZE,
+    DEFAULT_PAGE_SIZE, MAX_DEVICE_ID_LEN, MAX_MESSAGE_ENVELOPES, MAX_PAGE_SIZE,
     MAX_PINNED_MESSAGES, clamp_limit, now_ms, validate_client_id, validate_content_type,
     validate_sender_key_id,
 };
-use messenger_store::{MemberOnlyRow, MessageEnvelopeRecord, MessageRow, NewMessageRecord};
+use messenger_store::{
+    ChatRow, MemberOnlyRow, MessageEnvelopeRecord, MessageRow, NewMessageRecord,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -27,6 +29,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/chats/{id}/messages", get(list).post(send))
         .route("/v1/chats/{id}/pins", get(pins))
+        .route(
+            "/v1/chats/{id}/messages/{message_id}/comments",
+            get(list_comments).post(add_comment),
+        )
         .route("/v1/messages/{id}", patch(edit).delete(delete_message))
         .route("/v1/messages/{id}/pin", post(pin).delete(unpin))
         .route("/v1/messages/{id}/ack", post(ack))
@@ -57,7 +63,7 @@ pub(crate) async fn require_visible_message(
         .await?
         .filter(|message| message.chat_id == chat_id && !message.is_deleted())
         .ok_or_else(|| AppError::NotFound("message not found".to_string()))?;
-    if chat.kind() == ChatKind::Group && message.created_at < member.joined_at {
+    if chat.kind().limits_history_to_join() && message.created_at < member.joined_at {
         return Err(AppError::NotFound("message not found".to_string()));
     }
     Ok((message, member))
@@ -169,13 +175,140 @@ async fn resolve_envelopes(
     Ok(records)
 }
 
+/// Resolves a visible top-level post in a channel.
+async fn require_channel_post(
+    state: &AppState,
+    chat: &ChatRow,
+    member: &MemberOnlyRow,
+    post_id: i64,
+) -> Result<MessageRow> {
+    let post = state
+        .store
+        .message_by_id(post_id)
+        .await?
+        .filter(|message| {
+            message.chat_id == chat.id && !message.is_deleted() && message.comment_on.is_none()
+        })
+        .ok_or_else(|| {
+            AppError::BadRequest("comment target is not a post in this channel".to_string())
+        })?;
+    // Channels hide pre-join history (E2EE keys are not shared with later
+    // subscribers), so a post created before the member joined is not visible.
+    if post.created_at < member.joined_at {
+        return Err(AppError::BadRequest(
+            "comment target is not a post in this channel".to_string(),
+        ));
+    }
+    Ok(post)
+}
+
+/// Validates a comment on `post_id`, including an optional reply to another
+/// comment in the same thread (or the post itself).
+async fn validate_comment_target(
+    state: &AppState,
+    chat: &ChatRow,
+    member: &MemberOnlyRow,
+    post_id: i64,
+    reply_to: Option<i64>,
+) -> Result<()> {
+    if !chat.kind().is_channel() {
+        return Err(AppError::BadRequest(
+            "comments are only available in channel chats".to_string(),
+        ));
+    }
+    if !chat.comments_enabled() {
+        return Err(AppError::Forbidden(
+            "comments are disabled for this channel".to_string(),
+        ));
+    }
+    require_channel_post(state, chat, member, post_id).await?;
+    if let Some(reply_id) = reply_to
+        && reply_id != post_id
+    {
+        state
+            .store
+            .message_by_id(reply_id)
+            .await?
+            .filter(|message| {
+                message.chat_id == chat.id
+                    && !message.is_deleted()
+                    && message.comment_on == Some(post_id)
+                    && message.created_at >= member.joined_at
+            })
+            .ok_or_else(|| {
+                AppError::BadRequest("reply target is not in this comment thread".to_string())
+            })?;
+    }
+    Ok(())
+}
+
+/// Validates that a channel post replies to another visible post.
+async fn validate_post_reply(
+    state: &AppState,
+    chat: &ChatRow,
+    member: &MemberOnlyRow,
+    reply_to: Option<i64>,
+) -> Result<()> {
+    let Some(reply_id) = reply_to else {
+        return Ok(());
+    };
+    state
+        .store
+        .message_by_id(reply_id)
+        .await?
+        .filter(|message| {
+            message.chat_id == chat.id
+                && !message.is_deleted()
+                && message.comment_on.is_none()
+                && message.created_at >= member.joined_at
+        })
+        .ok_or_else(|| {
+            AppError::BadRequest("reply target is not a post in this channel".to_string())
+        })?;
+    Ok(())
+}
+
+/// Validates a reply in a direct or group chat (any visible message).
+async fn validate_reply(
+    state: &AppState,
+    chat_id: i64,
+    user_id: i64,
+    reply_to: Option<i64>,
+) -> Result<()> {
+    let Some(reply_id) = reply_to else {
+        return Ok(());
+    };
+    require_visible_message(state, chat_id, reply_id, user_id)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(_) => {
+                AppError::BadRequest("reply target is not in this chat".to_string())
+            }
+            other => other,
+        })?;
+    Ok(())
+}
+
 pub async fn send(
     State(state): State<AppState>,
     auth: Auth,
     Path(chat_id): Path<i64>,
     Json(request): Json<SendMessagesRequest>,
 ) -> Result<Json<MessagesResponse>> {
-    require_member(&state, chat_id, auth.user.id).await?;
+    send_inner(&state, &auth, chat_id, request, None).await
+}
+
+/// Shared by `POST /messages` and `POST /messages/{post}/comments`; the latter
+/// forces `comment_on` for every message in the batch.
+async fn send_inner(
+    state: &AppState,
+    auth: &Auth,
+    chat_id: i64,
+    request: SendMessagesRequest,
+    forced_comment_on: Option<i64>,
+) -> Result<Json<MessagesResponse>> {
+    let member = require_member(state, chat_id, auth.user.id).await?;
+    let chat = load_chat(state, chat_id).await?;
     if !state.limiter.check(
         &format!("write:{}", auth.user.id),
         state.settings.rate_write_per_min,
@@ -195,17 +328,25 @@ pub async fn send(
     let mut prepared: Vec<NewMessageRecord> = Vec::with_capacity(request.messages.len());
 
     for new_message in &request.messages {
-        validate_new_message(&state, new_message)?;
+        validate_new_message(state, new_message)?;
 
-        if let Some(reply_to) = new_message.reply_to {
-            require_visible_message(&state, chat_id, reply_to, auth.user.id)
-                .await
-                .map_err(|error| match error {
-                    AppError::NotFound(_) => {
-                        AppError::BadRequest("reply target is not in this chat".to_string())
-                    }
-                    other => other,
-                })?;
+        let comment_on = forced_comment_on.or(new_message.comment_on);
+        match comment_on {
+            Some(post_id) => {
+                validate_comment_target(state, &chat, &member, post_id, new_message.reply_to)
+                    .await?;
+            }
+            None if chat.kind().is_channel() => {
+                if !member.role().can_post_in_channel() {
+                    return Err(AppError::Forbidden(
+                        "only the owner or an admin can post in this channel".to_string(),
+                    ));
+                }
+                validate_post_reply(state, &chat, &member, new_message.reply_to).await?;
+            }
+            None => {
+                validate_reply(state, chat_id, auth.user.id, new_message.reply_to).await?;
+            }
         }
 
         for file_id in &new_message.attachment_ids {
@@ -228,7 +369,7 @@ pub async fn send(
             }
         }
 
-        let envelopes = resolve_envelopes(&state, chat_id, &new_message.envelopes).await?;
+        let envelopes = resolve_envelopes(state, chat_id, &new_message.envelopes).await?;
         let content_type = new_message
             .content_type
             .clone()
@@ -238,6 +379,7 @@ pub async fn send(
             content_type,
             sender_key_id: new_message.sender_key_id.clone(),
             reply_to: new_message.reply_to,
+            comment_on,
             attachment_ids: new_message.attachment_ids.clone(),
             envelopes,
         });
@@ -259,7 +401,7 @@ pub async fn send(
             rows.push(row);
         }
     }
-    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    let messages = render_messages(state, rows, auth.device_pk).await?;
 
     // Only devices that received a new envelope in this call are pushed. A
     // chunked group delivery (same client_id) or a retried request therefore
@@ -287,12 +429,12 @@ pub async fn send(
             };
             let mut dto = base.clone();
             dto.ciphertext = ciphertext;
-            events::broadcast_user_device(
-                &state,
-                *recipient_user_id,
-                *device_pk,
-                events::message_new_single(&dto),
-            );
+            let frame = if prepared_message.comment_on.is_some() {
+                events::comment_new(&dto)
+            } else {
+                events::message_new_single(&dto)
+            };
+            events::broadcast_user_device(state, *recipient_user_id, *device_pk, frame);
         }
     }
 
@@ -316,7 +458,7 @@ pub async fn list(
     }
     let limit = clamp_limit(query.limit, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
     let chat = crate::chats::load_chat(&state, chat_id).await?;
-    let since = if chat.kind() == ChatKind::Group {
+    let since = if chat.kind().limits_history_to_join() {
         Some(member.joined_at)
     } else {
         None
@@ -346,6 +488,91 @@ pub async fn list(
     }
     let messages = render_messages(&state, rows, auth.device_pk).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
+}
+
+/// Ensures `post_id` is a top-level post in a channel the caller can see.
+async fn require_post_for_comments(
+    state: &AppState,
+    chat_id: i64,
+    member: &MemberOnlyRow,
+    post_id: i64,
+) -> Result<()> {
+    let chat = load_chat(state, chat_id).await?;
+    if !chat.kind().is_channel() {
+        return Err(AppError::BadRequest(
+            "comments are only available in channel chats".to_string(),
+        ));
+    }
+    require_channel_post(state, &chat, member, post_id).await?;
+    Ok(())
+}
+
+/// `GET /v1/chats/{id}/messages/{post_id}/comments`
+pub async fn list_comments(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((chat_id, post_id)): Path<(i64, i64)>,
+    Query(query): Query<MessagePageQuery>,
+) -> Result<Json<MessagesResponse>> {
+    let member = require_member(&state, chat_id, auth.user.id).await?;
+    if query.before.is_some() && query.after.is_some() {
+        return Err(AppError::BadRequest(
+            "use either 'before' or 'after', not both".to_string(),
+        ));
+    }
+    require_post_for_comments(&state, chat_id, &member, post_id).await?;
+
+    let limit = clamp_limit(query.limit, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    // Channels hide pre-join history, so comments before `joined_at` are not
+    // returned (their ciphertext envelopes do not exist for this device anyway).
+    let mut rows = state
+        .store
+        .comments_page(
+            chat_id,
+            post_id,
+            limit + 1,
+            query.before,
+            query.after,
+            Some(member.joined_at),
+            auth.device_pk,
+        )
+        .await?;
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        if query.after.is_some() {
+            rows.truncate(limit as usize);
+        } else {
+            let excess = rows.len() - limit as usize;
+            rows.drain(0..excess);
+        }
+    }
+    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    Ok(Json(MessagesResponse { messages, has_more }))
+}
+
+/// `POST /v1/chats/{id}/messages/{post_id}/comments`
+///
+/// Accepts a single message (same shape as one entry of `messages` in
+/// `POST /v1/chats/{id}/messages`); `comment_on` is forced to `post_id`.
+pub async fn add_comment(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((chat_id, post_id)): Path<(i64, i64)>,
+    Json(new_message): Json<NewMessage>,
+) -> Result<Json<MessagesResponse>> {
+    send_inner(
+        &state,
+        &auth,
+        chat_id,
+        SendMessagesRequest {
+            messages: vec![NewMessage {
+                comment_on: Some(post_id),
+                ..new_message
+            }],
+        },
+        Some(post_id),
+    )
+    .await
 }
 
 pub async fn edit(
@@ -443,6 +670,12 @@ pub async fn pin(
             "you cannot pin messages in this chat".to_string(),
         ));
     }
+    let chat = load_chat(&state, chat_id).await?;
+    if chat.kind().is_channel() && message.is_comment() {
+        return Err(AppError::BadRequest(
+            "only posts can be pinned in a channel".to_string(),
+        ));
+    }
     state.store.set_pinned(id, Some(auth.user.id)).await?;
     broadcast_chat(
         &state,
@@ -482,7 +715,7 @@ pub async fn pins(
 ) -> Result<Json<MessagesResponse>> {
     let member = require_member(&state, chat_id, auth.user.id).await?;
     let chat = crate::chats::load_chat(&state, chat_id).await?;
-    let since = if chat.kind() == ChatKind::Group {
+    let since = if chat.kind().limits_history_to_join() {
         Some(member.joined_at)
     } else {
         None

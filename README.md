@@ -15,8 +15,10 @@ distribution endpoints.
 |---|---|
 | Auth | register, login, refresh rotation, logout, session list/revoke |
 | Users | profile, bio, 6 privacy flags, block/unblock, search, account deletion |
-| Chats | 1:1 (many chats per pair), groups, roles, add/remove, leave, ownership transfer |
-| Messages | bulk create (idempotent via `client_id`), edit, delete, reply, pin, cursors |
+| Chats | 1:1 (many chats per pair), groups, channels, roles, add/remove, leave, ownership transfer |
+| Channels | broadcasts (owner/admin post), public `@username` join, subscriber comments, threaded posts |
+| Guilds | Discord-style servers: named text channels (backed by group chats) and voice channels (roster + WS signalling) |
+| Messages | bulk create (idempotent via `client_id`), edit, delete, reply, pin, post replies, comments, cursors |
 | Reactions | exactly 16 emoji, `❤️` normalised to `❤` |
 | Files | streaming upload with size limits, authorized download |
 | Avatars | gallery (≤ 20), 512×512 JPEG normalisation |
@@ -136,6 +138,9 @@ and the E2EE flow. Quick map:
 - `GET /.well-known/messenger` — transports, limits, padding buckets, reactions
 - `POST /v1/auth/{register,login,refresh}` — tokens and device binding
 - `/v1/users/*`, `/v1/chats/*`, `/v1/messages/*`, `/v1/files/*`
+- `/v1/channels/{username}` and `/v1/channels/{username}/join` — public channels
+- `/v1/chats/{id}/messages/{post_id}/comments` — channel comments
+- `/v1/guilds/*` — Discord-style servers with named text and voice channels
 - `/v1/e2ee/*` — prekeys, bundles, sender keys, pending queue
 - `POST /v1/ws/ticket` + `GET /v1/ws?ticket=...` — realtime events
 - `/v1/admin/*` — app admins only
@@ -145,6 +150,44 @@ Errors are always:
 ```json
 {"error":{"code":"not_found","message":"chat not found"}}
 ```
+
+## Channels
+
+Channels are Telegram-style broadcast chats built on the same membership, role
+and E2EE envelope model as groups:
+
+- **Roles:** `owner`/`admin` create posts; `moderator` moderates (deletes)
+  comments and pins posts; `member` is a subscriber that reads, reacts and —
+  when `comments_enabled` is on — comments.
+- **Public channels** have a unique `@username`, are discoverable with
+  `GET /v1/channels/{username}` and joinable with
+  `POST /v1/channels/{username}/join`. Private channels omit the username and
+  are joined by an admin adding subscribers.
+- **Posts** are top-level messages; a post may reply to another post
+  (`reply_to`). **Comments** are messages with `comment_on = <post_id>` and may
+  reply to other comments in the same thread. Reactions work on both.
+- The post feed (`GET /v1/chats/{id}/messages`) excludes comments and reports
+  `comment_count`; comments are served by
+  `/v1/chats/{id}/messages/{post_id}/comments`.
+- Because the server is an opaque E2EE relay, subscribers see only content
+  created after they joined (no ciphertext envelopes exist for older history).
+
+## Guilds (Discord-style)
+
+Guilds are servers that contain **named channels** of two kinds:
+
+- **Text channels** — backed by a normal group chat (reusing messages,
+  reactions, pins and E2EE); the channel exposes its `chat_id`. These backing
+  chats are hidden from `GET /v1/chats` and managed only through the guild API.
+- **Voice channels** — ephemeral in-memory rosters. `POST .../voice/join`
+  returns the current participants plus TURN credentials (when configured) and
+  broadcasts `voice.joined`; leaving broadcasts `voice.left`. Media is WebRTC and
+  signalling uses the existing WS `call.*` relay, now allowed for shared-guild
+  members as well as shared chats.
+
+Guild roles reuse `owner`/`admin`/`moderator`/`member`; owner/admin manage
+channels and members, only the owner changes roles, transfers ownership or
+deletes the guild. Roles are mirrored onto every text channel's backing chat.
 
 ## Tests
 

@@ -38,12 +38,16 @@ pub fn normalize_reaction(input: &str) -> Option<&'static str> {
         .find(|&r| r == cleaned.as_str())
 }
 
-/// Kind of a chat. Only direct and group chats exist (channels are out of scope).
+/// Kind of a chat.
+///
+/// A *channel* is a Telegram-style broadcast chat: only the owner and admins
+/// create posts, while subscribers read, react and (when enabled) comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatKind {
     Direct,
     Group,
+    Channel,
 }
 
 impl ChatKind {
@@ -51,6 +55,7 @@ impl ChatKind {
         match self {
             ChatKind::Direct => "direct",
             ChatKind::Group => "group",
+            ChatKind::Channel => "channel",
         }
     }
 
@@ -58,8 +63,51 @@ impl ChatKind {
         match value {
             "direct" => Some(ChatKind::Direct),
             "group" => Some(ChatKind::Group),
+            "channel" => Some(ChatKind::Channel),
             _ => None,
         }
+    }
+
+    pub fn is_channel(self) -> bool {
+        matches!(self, ChatKind::Channel)
+    }
+
+    /// Whether history is limited to the moment the member joined. Both groups
+    /// and channels hide pre-join history because E2EE keys are not shared with
+    /// later subscribers.
+    pub fn limits_history_to_join(self) -> bool {
+        matches!(self, ChatKind::Group | ChatKind::Channel)
+    }
+}
+
+/// Kind of a Discord-style guild (server) channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuildChannelKind {
+    /// A named chat backed by a regular group chat.
+    Text,
+    /// A named voice room with an ephemeral participant roster.
+    Voice,
+}
+
+impl GuildChannelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuildChannelKind::Text => "text",
+            GuildChannelKind::Voice => "voice",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "text" => Some(GuildChannelKind::Text),
+            "voice" => Some(GuildChannelKind::Voice),
+            _ => None,
+        }
+    }
+
+    pub fn is_voice(self) -> bool {
+        matches!(self, GuildChannelKind::Voice)
     }
 }
 
@@ -114,6 +162,16 @@ impl ChatRole {
     }
 
     pub fn is_privileged(self) -> bool {
+        !matches!(self, ChatRole::Member)
+    }
+
+    /// Only owners and admins may create top-level posts in a channel.
+    pub fn can_post_in_channel(self) -> bool {
+        matches!(self, ChatRole::Owner | ChatRole::Admin)
+    }
+
+    /// Moderators and above may remove or moderate other people's comments.
+    pub fn can_moderate_comments(self) -> bool {
         !matches!(self, ChatRole::Member)
     }
 }
@@ -204,6 +262,38 @@ mod tests {
         assert!(ChatRole::Moderator.can_pin());
         assert!(ChatRole::Admin.can_edit_chat());
         assert!(!ChatRole::Member.can_edit_chat());
+    }
+
+    #[test]
+    fn channel_capabilities() {
+        assert!(ChatRole::Owner.can_post_in_channel());
+        assert!(ChatRole::Admin.can_post_in_channel());
+        assert!(!ChatRole::Moderator.can_post_in_channel());
+        assert!(!ChatRole::Member.can_post_in_channel());
+
+        assert!(ChatRole::Moderator.can_moderate_comments());
+        assert!(ChatRole::Admin.can_moderate_comments());
+        assert!(!ChatRole::Member.can_moderate_comments());
+
+        assert_eq!(ChatKind::parse("channel"), Some(ChatKind::Channel));
+        assert!(ChatKind::Channel.is_channel());
+        assert!(ChatKind::Channel.limits_history_to_join());
+        assert!(!ChatKind::Direct.is_channel());
+    }
+
+    #[test]
+    fn guild_channel_kinds() {
+        assert_eq!(
+            GuildChannelKind::parse("text"),
+            Some(GuildChannelKind::Text)
+        );
+        assert_eq!(
+            GuildChannelKind::parse("voice"),
+            Some(GuildChannelKind::Voice)
+        );
+        assert_eq!(GuildChannelKind::parse("other"), None);
+        assert!(GuildChannelKind::Voice.is_voice());
+        assert!(!GuildChannelKind::Text.is_voice());
     }
 
     #[test]

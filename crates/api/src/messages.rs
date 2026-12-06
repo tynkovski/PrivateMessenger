@@ -13,6 +13,10 @@ pub struct NewMessage {
     pub sender_key_id: Option<String>,
     #[serde(default)]
     pub reply_to: Option<i64>,
+    /// When set, this message is a comment on the given channel post. Comments
+    /// are only accepted in channel chats that have comments enabled.
+    #[serde(default)]
+    pub comment_on: Option<i64>,
     #[serde(default)]
     pub attachment_ids: Vec<i64>,
     /// Per-recipient-device ciphertexts. Every message must address at least one
@@ -78,6 +82,10 @@ pub struct MessageDto {
     pub content_type: String,
     pub sender_key_id: Option<String>,
     pub reply_to: Option<i64>,
+    /// `Some(post_id)` when this message is a comment on a channel post.
+    pub comment_on: Option<i64>,
+    /// Number of non-deleted comments on this top-level post (0 for comments).
+    pub comment_count: i64,
     pub attachments: Vec<FileDto>,
     pub reactions: Vec<ReactionDto>,
     pub created_at: i64,

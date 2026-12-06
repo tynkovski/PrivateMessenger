@@ -27,6 +27,7 @@ pub async fn render_messages(
 
     let attachments = state.store.attachments_for_messages(&ids).await?;
     let reactions = state.store.reactions_for_messages(&ids).await?;
+    let comment_counts = state.store.comment_counts_for_posts(&ids).await?;
 
     let mut files_by_message: HashMap<i64, Vec<FileDto>> = HashMap::new();
     for attachment in attachments {
@@ -61,7 +62,8 @@ pub async fn render_messages(
             let attachments = files_by_message.remove(&row.id).unwrap_or_default();
             let reactions =
                 grouped_reactions(&reactions_by_message.remove(&row.id).unwrap_or_default());
-            message_dto(&row, ciphertext, attachments, reactions)
+            let comment_count = comment_counts.get(&row.id).copied().unwrap_or(0);
+            message_dto(&row, ciphertext, attachments, reactions, comment_count)
         })
         .collect())
 }

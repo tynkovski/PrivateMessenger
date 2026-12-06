@@ -1,7 +1,8 @@
 //! Store rows to wire DTOs.
 
 use messenger_api::{
-    ChatDetailDto, ChatDto, FileDto, MeDto, MemberDto, MessageDto, PrivacyDto, ReactionDto, UserDto,
+    ChannelInfoDto, ChatDetailDto, ChatDto, FileDto, MeDto, MemberDto, MessageDto, PrivacyDto,
+    ReactionDto, UserDto,
 };
 use messenger_domain::{ChatKind, ChatRole};
 use messenger_store::{ChatListRow, ChatRow, FileRow, MemberRow, MessageRow, ReactionRow, UserRow};
@@ -46,6 +47,7 @@ pub fn message_dto(
     ciphertext: &str,
     attachments: Vec<FileDto>,
     reactions: Vec<ReactionDto>,
+    comment_count: i64,
 ) -> MessageDto {
     let deleted = message.is_deleted();
     MessageDto {
@@ -61,6 +63,12 @@ pub fn message_dto(
         content_type: message.content_type.clone(),
         sender_key_id: message.sender_key_id.clone(),
         reply_to: message.reply_to,
+        comment_on: message.comment_on,
+        comment_count: if message.is_comment() {
+            0
+        } else {
+            comment_count
+        },
         attachments: if deleted { Vec::new() } else { attachments },
         reactions: if deleted { Vec::new() } else { reactions },
         created_at: message.created_at,
@@ -159,6 +167,8 @@ pub fn chat_list_dto(row: &ChatListRow, last_message: Option<MessageDto>) -> Cha
         title: row.title.clone(),
         avatar_id: row.avatar_id,
         owner_id: row.owner_id,
+        username: row.username.clone(),
+        comments_enabled: row.comments_enabled(),
         created_at: row.created_at,
         updated_at: row.updated_at,
         role: row.role(),
@@ -181,6 +191,8 @@ pub fn chat_detail_dto(
             title: chat.title.clone(),
             avatar_id: chat.avatar_id,
             owner_id: chat.owner_id,
+            username: chat.username.clone(),
+            comments_enabled: chat.comments_enabled(),
             created_at: chat.created_at,
             updated_at: chat.updated_at,
             role,
@@ -188,6 +200,20 @@ pub fn chat_detail_dto(
             last_message,
         },
         members,
+    }
+}
+
+pub fn channel_info_dto(chat: &ChatRow, member_count: i64, is_member: bool) -> ChannelInfoDto {
+    ChannelInfoDto {
+        id: chat.id,
+        title: chat.title.clone(),
+        username: chat.username.clone().unwrap_or_default(),
+        avatar_id: chat.avatar_id,
+        owner_id: chat.owner_id,
+        created_at: chat.created_at,
+        member_count,
+        comments_enabled: chat.comments_enabled(),
+        is_member,
     }
 }
 

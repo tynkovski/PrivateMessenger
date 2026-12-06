@@ -206,18 +206,23 @@ user still owns any group (transfer ownership first).
 
 ## Chats
 
-Chat kinds: `direct` and `group`. **Direct chats are not unique per pair** —
-every `POST /v1/chats` creates a new chat, as planned in RUST-PLAN.md §7.
+Chat kinds: `direct`, `group` and `channel`. **Direct chats are not unique per
+pair** — every `POST /v1/chats` creates a new chat, as planned in RUST-PLAN.md
+§7. A **channel** is a broadcast chat: only the owner and admins create posts,
+while subscribers read, react and (when enabled) comment. See [Channels](#channels).
 
-Roles: `owner`, `admin`, `moderator`, `member`.
+Roles: `owner`, `admin`, `moderator`, `member` (a channel `member` is a
+subscriber).
 
 | Action | Allowed roles |
 |---|---|
 | edit title/avatar | owner, admin |
-| delete group | owner |
-| add members | owner, admin, moderator |
-| remove members | owner, admin (admins cannot remove admins) |
-| pin messages | owner, admin, moderator |
+| delete group/channel | owner |
+| add members/subscribers | owner, admin, moderator |
+| remove members/subscribers | owner, admin (admins cannot remove admins) |
+| pin messages/posts | owner, admin, moderator |
+| create channel posts | owner, admin (moderators and members cannot post) |
+| create channel comments | any subscriber, when `comments_enabled` |
 | change roles / transfer ownership | owner |
 
 ### POST /v1/chats
@@ -234,14 +239,25 @@ Group:
 {"kind":"group","title":"Team","member_ids":[2,3]}
 ```
 
-Groups are capped at `MAX_GROUP_MEMBERS` (default 500) and blocked users
-cannot be added to a group. Returns `201` with a `ChatDetailDto`:
+Channel (public, discoverable via `@username`):
+
+```json
+{"kind":"channel","title":"News","username":"news",
+ "comments_enabled":true,"member_ids":[2,3]}
+```
+
+Groups and channels are capped at `MAX_GROUP_MEMBERS` (default 500) and blocked
+users cannot be added. A channel `username` must be 3–32 chars (`[a-z0-9_.]`,
+case-insensitive, stored lower-case) and unique; omit it for a private channel
+that is joined only by an admin adding subscribers. Returns `201` with a
+`ChatDetailDto`:
 
 ```json
 {
-  "id": 7, "kind": "direct", "title": "", "avatar_id": null,
-  "owner_id": 1, "created_at": 1730000000000, "updated_at": 1730000000000,
-  "role": "owner", "member_count": 2, "last_message": null,
+  "id": 7, "kind": "channel", "title": "News", "avatar_id": null,
+  "owner_id": 1, "username": "news", "comments_enabled": true,
+  "created_at": 1730000000000, "updated_at": 1730000000000,
+  "role": "owner", "member_count": 3, "last_message": null,
   "members": [{"user_id":1,"username":"alice","display_name":"Alice",
                "avatar_id":null,"role":"owner","joined_at":1730000000000,
                "online":true}]
@@ -263,12 +279,22 @@ Cursor pagination on `(updated_at, id)` descending. Returns `ChatDto[]` with
 {"title":"New title", "avatar_id":12}
 ```
 
-`{"clear_avatar": true}` clears the chat avatar. Group title must be non-empty.
+`{"clear_avatar": true}` clears the chat avatar. A group or channel title must
+be non-empty. Channel-only settings:
+
+```json
+{"username":"news2", "comments_enabled":false}
+```
+
+`username` sets/changes the public handle (`409` if taken);
+`{"clear_username": true}` removes it and makes the channel private.
+`comments_enabled` toggles subscriber comments. Sending any of these fields to a
+non-channel chat is a `400`.
 
 ### DELETE /v1/chats/{id}
 
-Direct chats: any member may delete. Groups: owner only. Deletes the chat for
-everyone and emits `chat.deleted`.
+Direct chats: any member may delete. Groups and channels: owner only. Deletes
+the chat for everyone and emits `chat.deleted`.
 
 ### Members
 
@@ -278,8 +304,147 @@ everyone and emits `chat.deleted`.
 | POST | `/v1/chats/{id}/members` | `{"user_id":3}` | add to a group |
 | DELETE | `/v1/chats/{id}/members/{user_id}` | | remove from a group |
 | PUT | `/v1/chats/{id}/members/{user_id}/role` | `{"role":"moderator"}` | owner only; `owner` is rejected (use transfer) |
-| POST | `/v1/chats/{id}/leave` | | direct chat → deleted; group owner must transfer first (`409`) |
+| POST | `/v1/chats/{id}/leave` | | direct chat → deleted; group/channel owner must transfer first (`409`) |
 | POST | `/v1/chats/{id}/transfer` | `{"user_id":3}` | owner → admin, target → owner |
+
+## Channels
+
+Channels reuse the chat membership and role model. A `member` is a subscriber.
+`moderator` can moderate (delete) comments and pin posts but cannot create
+posts; `admin` and `owner` can post.
+
+### Public discovery and joining
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/v1/channels/{username}` | `ChannelInfoDto` for a public channel (`404` if none) |
+| POST | `/v1/channels/{username}/join` | subscribe the caller; idempotent; returns `ChatDetailDto` |
+
+`ChannelInfoDto`:
+
+```json
+{"id":7,"title":"News","username":"news","avatar_id":null,"owner_id":1,
+ "created_at":1730000000000,"member_count":3,"comments_enabled":true,
+ "is_member":false}
+```
+
+Private channels have no username; an admin adds subscribers with
+`POST /v1/chats/{id}/members`.
+
+### Posts and comments
+
+- A **post** is a top-level message in the channel (`comment_on` is `null`).
+  Only owner/admin may create one. A post may reply to another post via
+  `reply_to` (threaded posts).
+- A **comment** is a message with `comment_on = <post_id>`; any subscriber may
+  create one while `comments_enabled` is true. `reply_to` may point at another
+  comment in the same thread (or at the post).
+- Reactions work on posts and comments alike.
+- `MessageDto.comment_count` on a post is the number of non-deleted comments;
+  it is `0` for comments.
+
+The normal message routes create posts; two channel-specific routes handle
+comments:
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/v1/chats/{id}/messages` | post feed (comments excluded) |
+| GET | `/v1/chats/{id}/messages/{post_id}/comments` | paginated comments for a post |
+| POST | `/v1/chats/{id}/messages/{post_id}/comments` | create one comment |
+| POST | `/v1/chats/{id}/messages` | create posts, or comments via `comment_on` |
+
+The comment `POST` body is a single message object:
+
+```json
+{"client_id":"uuid-c1",
+ "reply_to":null,
+ "envelopes":[{"recipient_user_id":2,"device_id":"phone","ciphertext":"base64"}],
+ "content_type":"text","attachment_ids":[]}
+```
+
+Comments are paginated like the message feed (`limit`, `before`, `after`).
+Because the relay is E2EE, a subscriber only sees posts/comments created after
+they joined (their devices have no ciphertext envelopes for older history).
+
+## Guilds (Discord-style servers)
+
+A guild is a container of **named channels** with its own membership and roles
+(Discord "server"). Two channel kinds exist:
+
+| kind | description |
+|---|---|
+| `text` | named channel backed by a group chat; messages, reactions, pins and E2EE reuse `/v1/chats/{chat_id}/...` |
+| `voice` | named voice room; no message storage, ephemeral in-memory roster, WebSocket signalling (media over WebRTC/TURN) |
+
+Guild roles reuse `owner`/`admin`/`moderator`/`member`: owner/admin manage
+channels and members, only the owner changes roles/transfers/deletes, and the
+roles are mirrored onto each text channel's backing chat.
+
+### Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/v1/guilds` | guilds you belong to (`GuildDto[]`) |
+| POST | `/v1/guilds` | `{"name":"Devs"}` → `201` + `GuildDetailDto` |
+| GET | `/v1/guilds/{id}` | `GuildDetailDto` (members only; `404` otherwise) |
+| PATCH | `/v1/guilds/{id}` | rename (owner/admin) |
+| DELETE | `/v1/guilds/{id}` | owner only |
+| GET | `/v1/guilds/{id}/members` | `GuildMemberDto[]` |
+| POST | `/v1/guilds/{id}/members` | `{"user_id":2}` (owner/admin) |
+| DELETE | `/v1/guilds/{id}/members/{user_id}` | remove (owner; admin cannot remove an admin) |
+| PUT | `/v1/guilds/{id}/members/{user_id}/role` | `{"role":"moderator"}` (owner only) |
+| POST | `/v1/guilds/{id}/leave` | leave; owner must transfer first (`409`) |
+| POST | `/v1/guilds/{id}/transfer` | `{"user_id":2}` (owner only) |
+| POST | `/v1/guilds/{id}/channels` | `{"name":"general","kind":"text"}` or `kind:"voice"` |
+| PATCH | `/v1/guilds/{id}/channels/{channel_id}` | rename (`name`) / reorder (`position`) |
+| DELETE | `/v1/guilds/{id}/channels/{channel_id}` | delete a channel |
+| GET | `/v1/guilds/{id}/channels/{channel_id}/voice` | voice roster |
+| POST | `/v1/guilds/{id}/channels/{channel_id}/voice/join` | join voice |
+| POST | `/v1/guilds/{id}/channels/{channel_id}/voice/leave` | leave voice |
+
+`GuildDetailDto` (flattened `GuildDto`):
+
+```json
+{
+  "id": 7, "name": "Devs", "owner_id": 1, "role": "owner",
+  "member_count": 3, "channel_count": 2,
+  "created_at": 1730000000000, "updated_at": 1730000000000,
+  "channels": [
+    {"id":10,"guild_id":7,"name":"general","kind":"text",
+     "position":0,"chat_id":42,"created_at":1730000000000},
+    {"id":11,"guild_id":7,"name":"Voice Lounge","kind":"voice",
+     "position":1,"chat_id":null,"created_at":1730000000000}
+  ],
+  "members": [{"user_id":1,"username":"alice","display_name":"Alice",
+               "avatar_id":null,"role":"owner","joined_at":1730000000000,
+               "online":true}],
+  "voice": [{"channel_id":11,"participants":[]}]
+}
+```
+
+**Text channels** expose their `chat_id`; use the normal chat/message endpoints
+for them. Those backing chats are hidden from `GET /v1/chats` and reject direct
+membership/title changes (`403`) — manage them through the guild. Membership and
+roles stay in sync automatically.
+
+**Voice channels** keep a roster keyed by `(guild, user)`, so a user is in at
+most one voice channel per guild; joining another one emits `voice.left` for the
+old channel. Joining returns the current roster plus TURN credentials (or
+`null` when TURN is not configured):
+
+```json
+{"channel_id":11,
+ "participants":[{"user_id":2,"username":"bob","display_name":"Bob",
+                   "avatar_id":null,"device_pk":9,"joined_at":1730000000000,
+                   "muted":false}],
+ "turn":{"urls":["turn:example.org:3478"],"username":"...","credential":"...","ttl":3600}}
+```
+
+Media is WebRTC; signalling uses the existing WS `call.*` frames with
+`to_user_id`, which are now authorised for users sharing either a chat **or a
+guild**. Realtime events: `guild.created/updated/deleted`,
+`guild.member_added/removed/role_changed/ownership_transferred`,
+`guild.channel_created/updated/deleted`, `voice.joined`, `voice.left`.
 
 ## Messages
 
@@ -318,7 +483,11 @@ device pair) and sends `envelopes`:
   envelopes to the same message, so a large group can be delivered in chunks
   (up to 1000 envelopes per request); only newly added devices are pushed.
 - `reply_to` must point to a live message in the same chat that you can see
-  (not older than your group join time).
+  (not older than your group join time). In a channel, a post may reply to
+  another post; comments reply within their thread.
+- In a channel, top-level messages require the owner/admin role; set
+  `comment_on` to `<post_id>` to create a comment instead (any subscriber, when
+  comments are enabled). `comment_on` is rejected on direct/group chats.
 - Attachments must be your own uploads; a file can be bound to one chat only.
 
 Response: `{"messages":[MessageDto...],"has_more":false}`.
@@ -326,9 +495,10 @@ Response: `{"messages":[MessageDto...],"has_more":false}`.
 ### GET /v1/chats/{id}/messages
 
 Query: `limit` (default 50, max 100) and **either** `before=<id>` (older page)
-**or** `after=<id>` (newer page). Results are ascending by id. In group chats,
-results start at your join time; history from before you joined is not returned.
-Deleted messages
+**or** `after=<id>` (newer page). Results are ascending by id. In group and
+channel chats, results start at your join time; history from before you joined
+is not returned. For channels this endpoint returns the **post feed only** —
+comments are fetched from `/messages/{post_id}/comments`. Deleted messages
 are tombstones: `deleted_at` set, `ciphertext` empty, attachments/reactions
 omitted. A message is returned only to the devices it was addressed to, with
 that device's `ciphertext`.
@@ -361,8 +531,9 @@ Marks a message delivered for the **current device**; consumed by the E2EE
 pending queue.
 
 Message-scoped actions (`edit`, `delete`, `pin`/`unpin`, `ack`, `reply_to` and
-reactions) treat messages from before your group join time as missing (`404`),
-just like the message list does.
+reactions) treat messages from before your group/channel join time as missing
+(`404`), just like the message list does. In channels, only posts can be pinned;
+pin a comment returns `400`.
 
 ## Reactions
 
@@ -374,7 +545,8 @@ just like the message list does.
 
 `{emoji}` is percent-encoded. Only the 16 emoji from the capability document
 are accepted; `❤️` (U+2764 U+FE0F) is normalised to `❤`, everything else is
-`400`. Reactions on messages from before your group join time return `404`.
+`400`. Reactions apply to any message, including channel posts and comments.
+Reactions on messages from before your group/channel join time return `404`.
 
 ## Files
 

@@ -1020,7 +1020,7 @@ async fn bulk_insert_rolls_back_on_failure() {
         .unwrap();
     let chat_id = state
         .store
-        .create_chat("group", "G", user_id, &[])
+        .create_chat("group", "G", user_id, &[], None, false)
         .await
         .unwrap();
 
@@ -1030,6 +1030,7 @@ async fn bulk_insert_rolls_back_on_failure() {
             content_type: "text".to_string(),
             sender_key_id: None,
             reply_to: None,
+            comment_on: None,
             attachment_ids: vec![],
             envelopes: vec![],
         },
@@ -1038,6 +1039,7 @@ async fn bulk_insert_rolls_back_on_failure() {
             content_type: "text".to_string(),
             sender_key_id: None,
             reply_to: None,
+            comment_on: None,
             // A missing file makes the bind step fail mid-batch.
             attachment_ids: vec![999_999],
             envelopes: vec![],
@@ -1276,4 +1278,472 @@ async fn prekey_count_tracks_remaining_one_time_prekeys() {
     )
     .await;
     assert_eq!(body["count"], 2);
+}
+
+#[tokio::test]
+async fn channel_posts_comments_reactions_and_roles() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let (carol, carol_id) = register(&router, "carol").await;
+
+    let (status, channel) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "channel", "title": "News", "username": "news", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create channel: {channel}");
+    let chat_id = channel["id"].as_i64().unwrap();
+    assert_eq!(channel["kind"], "channel");
+    assert_eq!(channel["username"], "news");
+    assert_eq!(channel["comments_enabled"], json!(true));
+
+    let targets = [(alice_id, "alice-device"), (bob_id, "bob-device")];
+
+    // Subscribers cannot create top-level posts.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            json!({"messages": [{"client_id": "b1", "envelopes": envelopes(&targets, "Ym9i")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Owner posts.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "p1", "envelopes": envelopes(&targets, "cG9zdA==")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "post: {body}");
+    let post_id = body["messages"][0]["id"].as_i64().unwrap();
+
+    // Subscriber comments on the post.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{post_id}/comments"),
+            Some(&bob),
+            json!({"client_id": "c1", "envelopes": envelopes(&targets, "Y29tbWVudA==")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "comment: {body}");
+    let comment_id = body["messages"][0]["id"].as_i64().unwrap();
+    assert_eq!(body["messages"][0]["comment_on"], post_id);
+
+    // A comment cannot be the target of another comment thread.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{comment_id}/comments"),
+            Some(&alice),
+            json!({"client_id": "bad", "envelopes": envelopes(&targets, "YmFk")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Reply to the comment (same thread).
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{post_id}/comments"),
+            Some(&alice),
+            json!({"client_id": "c2", "reply_to": comment_id, "envelopes": envelopes(&targets, "cmVwbHk=")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "comment reply: {body}");
+    assert_eq!(body["messages"][0]["comment_on"], post_id);
+    assert_eq!(body["messages"][0]["reply_to"], comment_id);
+
+    // Reactions work on comments too.
+    let (status, body) = call(
+        &router,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/messages/{comment_id}/reactions/%F0%9F%91%8D"))
+            .header("authorization", format!("Bearer {bob}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reaction: {body}");
+    assert_eq!(body["reactions"][0]["emoji"], "👍");
+
+    // Posts can reply to posts.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "p2", "reply_to": post_id, "envelopes": envelopes(&targets, "cG9zdDI=")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "post reply: {body}");
+
+    // The post feed excludes comments and exposes the comment count.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let posts = body["messages"].as_array().unwrap();
+    assert_eq!(posts.len(), 2, "comments must not appear as posts: {body}");
+    let post = posts.iter().find(|m| m["id"] == post_id).unwrap();
+    assert_eq!(post["comment_count"], 2);
+
+    // Comments listing.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages/{post_id}/comments"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+
+    // Public discovery + join.
+    let (status, info) = call(
+        &router,
+        json_request("GET", "/v1/channels/news", Some(&carol), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["is_member"], json!(false));
+    assert_eq!(info["member_count"], 2);
+    let (status, _) = call(
+        &router,
+        json_request("POST", "/v1/channels/news/join", Some(&carol), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/members/{carol_id}/role"),
+            Some(&alice),
+            json!({"role": "moderator"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let all = [
+        (alice_id, "alice-device"),
+        (bob_id, "bob-device"),
+        (carol_id, "carol-device"),
+    ];
+
+    // A moderator cannot post but can moderate comments.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&carol),
+            json!({"messages": [{"client_id": "c4", "envelopes": envelopes(&all, "bW9k")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Promoting Bob to admin lets him post.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/members/{bob_id}/role"),
+            Some(&alice),
+            json!({"role": "admin"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            json!({"messages": [{"client_id": "admin-post", "envelopes": envelopes(&all, "YWRtaW4=")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin post: {body}");
+    let admin_post = body["messages"][0]["id"].as_i64().unwrap();
+
+    // Carol (moderator) can remove Bob's comment.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{admin_post}/comments"),
+            Some(&bob),
+            json!({"client_id": "c3", "envelopes": envelopes(&all, "bW9kY29tbWVudA==")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "comment: {body}");
+    let moderated = body["messages"][0]["id"].as_i64().unwrap();
+    let (status, _) = call(
+        &router,
+        bearer("DELETE", format!("/v1/messages/{moderated}"), &carol),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "moderator delete");
+}
+
+#[tokio::test]
+async fn public_channel_join_and_settings() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (status, channel) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "channel", "title": "Daily", "username": "daily"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create channel: {channel}");
+    let chat_id = channel["id"].as_i64().unwrap();
+
+    // Usernames are unique.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&bob),
+            json!({"kind": "channel", "title": "Copy", "username": "daily"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Join is idempotent.
+    for _ in 0..2 {
+        let (status, _) = call(
+            &router,
+            json_request("POST", "/v1/channels/daily/join", Some(&bob), Value::Null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, detail) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(detail["member_count"], 2);
+
+    // Owner posts; the new subscriber can read the feed.
+    let targets = [(alice_id, "alice-device"), (bob_id, "bob-device")];
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "d1", "envelopes": envelopes(&targets, "ZGFpbHk=")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "post: {body}");
+    let post_id = body["messages"][0]["id"].as_i64().unwrap();
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+    // Disabling comments blocks new comments but keeps the feed readable.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "PATCH",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&alice),
+            json!({"comments_enabled": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update channel: {body}");
+    assert_eq!(body["comments_enabled"], json!(false));
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{post_id}/comments"),
+            Some(&bob),
+            json!({"client_id": "c1", "envelopes": envelopes(&targets, "bm8=")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Changing and clearing the public username.
+    let (status, body) = call(
+        &router,
+        json_request(
+            "PATCH",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&alice),
+            json!({"username": "daily2"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rename channel: {body}");
+    assert_eq!(body["username"], "daily2");
+
+    let (status, _) = call(
+        &router,
+        json_request("GET", "/v1/channels/daily", Some(&bob), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        json_request("GET", "/v1/channels/daily2", Some(&bob), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &router,
+        json_request(
+            "PATCH",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&alice),
+            json!({"clear_username": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear username: {body}");
+    assert_eq!(body["username"], Value::Null);
+    let (status, _) = call(
+        &router,
+        json_request("GET", "/v1/channels/daily2", Some(&bob), Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn comments_are_channel_only() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (_, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    let chat_id = chat["id"].as_i64().unwrap();
+    let targets = [(alice_id, "alice-device"), (bob_id, "bob-device")];
+
+    let (_, body) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&alice),
+            json!({"messages": [{"client_id": "m1", "envelopes": envelopes(&targets, "b25l")}]}),
+        ),
+    )
+    .await;
+    let message_id = body["messages"][0]["id"].as_i64().unwrap();
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}/comments"),
+            Some(&bob),
+            json!({"client_id": "c1", "envelopes": envelopes(&targets, "dHdv")}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages"),
+            Some(&bob),
+            json!({"messages": [{"client_id": "m2", "comment_on": message_id, "envelopes": envelopes(&targets, "dGhyZWU=")}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}/comments"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
