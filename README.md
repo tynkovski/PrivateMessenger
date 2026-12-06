@@ -1,9 +1,9 @@
 # PrivateMessenger
 
-Backend for a private messenger built on the **opaque-server E2EE** model
-(RUST-PLAN.md §1): clients encrypt everything end-to-end, the server stores and
-forwards ciphertext plus routing metadata only. The server never holds private
-keys and cannot read messages.
+Backend for a private messenger built on the **opaque-server E2EE** model:
+clients encrypt everything end-to-end, the server stores and forwards ciphertext
+plus routing metadata only. The server never holds private keys and cannot read
+messages.
 
 Rust workspace: `axum` + `sqlx`, SQLite or PostgreSQL, REST + WebSocket, JWT
 sessions, file uploads, avatars, TURN credentials, and E2EE key/sender-key
@@ -30,14 +30,14 @@ distribution endpoints.
 | Moderation | app admins, suspension, bootstrap admin |
 | Ops | SQLite + PostgreSQL migrations, TLS (self-signed generation or your certs), Docker, systemd, capability document |
 
-Not implemented yet (tracked in RUST-PLAN.md): HTTP/3 listener, gRPC adapter,
-push notifications (FCM/APNs), and a `libsignal` dependency on the server.
-Model A needs no server-side crypto, so the `crypto` crate only validates key
-**shapes** — actual X3DH / Double Ratchet / sender keys live on clients.
+Not implemented yet: HTTP/3 listener, gRPC adapter, push notifications
+(FCM/APNs), and a `libsignal` dependency on the server. This opaque-server model
+needs no server-side crypto, so the `crypto` crate only validates key **shapes**
+— actual X3DH / Double Ratchet / sender keys live on clients.
 
 ## Requirements
 
-- Rust 1.82+ (edition 2021)
+- Rust 1.88+ (edition 2024)
 - A C toolchain for `aws-lc-rs` and bundled SQLite (`build-essential`, `cmake`, `clang`)
 
 ## Quick start (local)
@@ -64,6 +64,7 @@ CLI:
 messenger serve                 # run the server (migrations included)
 messenger migrate               # apply migrations and exit
 messenger gen-certs --dir data/certs --hosts localhost,192.168.1.10
+messenger gc                    # remove orphaned uploads and stale rows
 ```
 
 ## Docker
@@ -144,6 +145,8 @@ and the E2EE flow. Quick map:
 - `/v1/chats/{id}/messages/{post_id}/comments` — channel comments
 - `/v1/guilds/*` — Discord-style servers with named text and voice channels
 - `/v1/e2ee/*` — prekeys, bundles, sender keys, pending queue
+- `/v1/sealed/*` — anonymous sealed-sender delivery (access key, certificates, queue)
+- `GET /v1/calls/turn-credentials` — TURN REST credentials (when configured)
 - `POST /v1/ws/ticket` + `GET /v1/ws?ticket=...` — realtime events
 - `/v1/admin/*` — app admins only
 
@@ -211,7 +214,7 @@ the text mute.
 
 ```sh
 cargo test --workspace          # unit + API tests on SQLite
-scripts/smoke.sh                # real binary: HTTP, uploads, E2EE, WS, TLS
+bash scripts/smoke.sh           # real binary: HTTP, uploads, E2EE, WS, TLS
 TEST_DATABASE_URL=postgres://... cargo test -p messenger-store --test postgres
 ```
 
@@ -236,8 +239,9 @@ This is a backend MVP, not an audited product.
   Uploads have a per-user rate limit and storage quota, and `messenger gc`
   removes files that are no longer referenced.
 - Prekeys are rate-limited per requester/target (default 30/hour) to bound
-  one-time-prekey exhaustion. Device key endpoints require a shared chat,
-  and sender keys are bound to the requesting session's device.
+  one-time-prekey exhaustion, and one-time prekeys are popped atomically so two
+  requests never receive the same key. Device key endpoints require a shared
+  chat, and sender keys are bound to the requesting session's device.
 - Refresh tokens are rotated atomically (compare-and-swap); replaying a
   rotated-away token, or racing two refreshes with the same token, revokes the
   whole session (reuse detection).
