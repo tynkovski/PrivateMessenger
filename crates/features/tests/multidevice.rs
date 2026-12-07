@@ -316,6 +316,86 @@ async fn chunked_envelopes_append_to_the_same_message() {
 }
 
 #[tokio::test]
+async fn message_reports_the_sending_device() {
+    let (router, _dir) = test_app().await;
+    let (alice_phone, _) = register(&router, "alice").await;
+    let (alice_tablet, _) = login(&router, "alice", "alice-tablet").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let chat_id = direct_chat(&router, &alice_phone, bob_id).await;
+    let uri = format!("/v1/chats/{chat_id}/messages");
+
+    let (status, first) = call(
+        &router,
+        json_request(
+            "POST",
+            &uri,
+            Some(&alice_phone),
+            json!({"messages": [{
+                "client_id": "device-1",
+                "envelopes": [
+                    {"recipient_user_id": bob_id, "device_id": "bob-device", "ciphertext": "cGhvbmU="}
+                ]
+            }]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "send: {first}");
+    let message_id = first["messages"][0]["id"].as_i64().unwrap();
+    assert_eq!(first["messages"][0]["sender_device_id"], "alice-device");
+
+    // Recipients see the same device id in history and the pending queue.
+    let (_, history) = call(&router, json_request("GET", &uri, Some(&bob), Value::Null)).await;
+    assert_eq!(history["messages"][0]["sender_device_id"], "alice-device");
+    let (_, pending) = call(
+        &router,
+        json_request("GET", "/v1/e2ee/pending?limit=100", Some(&bob), Value::Null),
+    )
+    .await;
+    let pending_message = pending["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == message_id)
+        .expect("message in pending queue");
+    assert_eq!(pending_message["sender_device_id"], "alice-device");
+
+    // A chunked retry from another device of the same author must not rewrite
+    // the original sender device.
+    let (status, second) = call(
+        &router,
+        json_request(
+            "POST",
+            &uri,
+            Some(&alice_tablet),
+            json!({"messages": [{
+                "client_id": "device-1",
+                "envelopes": [
+                    {"recipient_user_id": bob_id, "device_id": "bob-device", "ciphertext": "cGhvbmU="}
+                ]
+            }]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "retry: {second}");
+    assert_eq!(second["messages"][0]["id"], message_id);
+    assert_eq!(second["messages"][0]["sender_device_id"], "alice-device");
+
+    // Once the authoring device is deleted the id can no longer be resolved.
+    let (status, _) = call(
+        &router,
+        bearer(
+            "DELETE",
+            "/v1/me/devices/alice-device".to_string(),
+            &alice_tablet,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, history) = call(&router, json_request("GET", &uri, Some(&bob), Value::Null)).await;
+    assert!(history["messages"][0]["sender_device_id"].is_null());
+}
+
+#[tokio::test]
 async fn deleting_a_device_removes_it_and_revokes_its_session() {
     let (router, _dir) = test_app().await;
     let (alice, _) = register(&router, "alice").await;

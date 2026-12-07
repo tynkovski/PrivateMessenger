@@ -170,6 +170,7 @@ impl Store {
         for statement in [
             "DELETE FROM sessions WHERE user_id = ?",
             "DELETE FROM message_acks WHERE user_id = ?",
+            "DELETE FROM message_reads WHERE user_id = ?",
             "DELETE FROM device_keys WHERE user_id = ?",
             "DELETE FROM one_time_prekeys WHERE user_id = ?",
             "DELETE FROM devices WHERE user_id = ?",

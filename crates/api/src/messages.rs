@@ -91,6 +91,10 @@ pub struct MessageDto {
     pub id: i64,
     pub chat_id: i64,
     pub sender_id: i64,
+    /// External device id (`devices.device_id`) of the device that created the
+    /// message. Recipients use it to address the sender's Signal session when
+    /// decrypting. `null` for pre-migration messages and deleted devices.
+    pub sender_device_id: Option<String>,
     pub client_id: Option<String>,
     pub ciphertext: String,
     pub content_type: String,

@@ -26,6 +26,9 @@ pub struct MessageEnvelopeRecord {
 /// A message prepared for atomic batch insertion.
 #[derive(Debug, Clone)]
 pub struct NewMessageRecord {
+    /// Device that authored the message; recipients address its Signal session
+    /// by this `devices.id`.
+    pub sender_device_pk: i64,
     pub client_id: Option<String>,
     pub content_type: String,
     pub sender_key_id: Option<String>,
@@ -51,9 +54,9 @@ impl Store {
         messages: &[NewMessageRecord],
     ) -> Result<Vec<InsertOutcome>, StoreError> {
         let insert_sql = self.sql(
-            "INSERT INTO messages (chat_id, sender_id, client_id, content_type, \
+            "INSERT INTO messages (chat_id, sender_id, sender_device_pk, client_id, content_type, \
              sender_key_id, reply_to, comment_on, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
         );
         let select_sql = self
@@ -84,6 +87,7 @@ impl Store {
             let inserted = sqlx::query_scalar::<sqlx::Any, i64>(&insert_sql)
                 .bind(chat_id)
                 .bind(sender_id)
+                .bind(message.sender_device_pk)
                 .bind(message.client_id.clone())
                 .bind(message.content_type.clone())
                 .bind(message.sender_key_id.clone())
@@ -712,6 +716,30 @@ impl Store {
             .bind(limit)
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// External id (`devices.device_id`) of the device that authored each
+    /// message. Messages from before the column existed, or whose device has
+    /// since been deleted, are simply absent from the map.
+    pub async fn sender_device_ids(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<HashMap<i64, String>, StoreError> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = placeholders(message_ids.len());
+        let query = format!(
+            "SELECT m.id, d.device_id FROM messages m \
+             JOIN devices d ON d.id = m.sender_device_pk \
+             WHERE m.id IN ({list})"
+        );
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, (i64, String)>(&sql);
+        for id in message_ids {
+            statement = statement.bind(*id);
+        }
+        Ok(statement.fetch_all(&self.pool).await?.into_iter().collect())
     }
 
     /// Ciphertexts addressed to a specific device for the given messages.

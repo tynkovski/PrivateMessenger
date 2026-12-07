@@ -44,6 +44,7 @@ pub fn grouped_reactions(rows: &[ReactionRow]) -> Vec<ReactionDto> {
 
 pub fn message_dto(
     message: &MessageRow,
+    sender_device_id: Option<String>,
     ciphertext: &str,
     attachments: Vec<FileDto>,
     reactions: Vec<ReactionDto>,
@@ -55,6 +56,7 @@ pub fn message_dto(
         id: message.id,
         chat_id: message.chat_id,
         sender_id: message.sender_id,
+        sender_device_id,
         client_id: message.client_id.clone(),
         ciphertext: if deleted {
             String::new()

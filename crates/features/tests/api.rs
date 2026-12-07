@@ -1023,9 +1023,15 @@ async fn bulk_insert_rolls_back_on_failure() {
         .create_chat("group", "G", user_id, &[], None, false)
         .await
         .unwrap();
+    let device_pk = state
+        .store
+        .upsert_device(user_id, "alice-device", "Alice device")
+        .await
+        .unwrap();
 
     let messages = vec![
         NewMessageRecord {
+            sender_device_pk: device_pk,
             client_id: Some("a".to_string()),
             content_type: "text".to_string(),
             sender_key_id: None,
@@ -1035,6 +1041,7 @@ async fn bulk_insert_rolls_back_on_failure() {
             envelopes: vec![],
         },
         NewMessageRecord {
+            sender_device_pk: device_pk,
             client_id: Some("b".to_string()),
             content_type: "text".to_string(),
             sender_key_id: None,

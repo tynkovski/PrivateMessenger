@@ -42,6 +42,7 @@ pub async fn render_messages(
     // Per-device ciphertexts live in `message_envelopes`; the message row
     // carries no ciphertext of its own.
     let envelopes = state.store.envelope_ciphertexts(device_pk, &ids).await?;
+    let sender_devices = state.store.sender_device_ids(&ids).await?;
 
     let attachments = state.store.attachments_for_messages(&ids).await?;
     let reactions = state.store.reactions_for_messages(&ids).await?;
@@ -83,6 +84,13 @@ pub async fn render_messages(
                 .get(&row.id)
                 .map(String::as_str)
                 .unwrap_or_default();
+            // Tombstones carry no decryptable body, so do not expose which
+            // device wrote them.
+            let sender_device_id = if row.is_deleted() {
+                None
+            } else {
+                sender_devices.get(&row.id).cloned()
+            };
             let attachments = files_by_message.remove(&row.id).unwrap_or_default();
             let reactions =
                 grouped_reactions(&reactions_by_message.remove(&row.id).unwrap_or_default());
@@ -94,6 +102,7 @@ pub async fn render_messages(
             };
             message_dto(
                 &row,
+                sender_device_id,
                 ciphertext,
                 attachments,
                 reactions,

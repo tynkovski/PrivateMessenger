@@ -33,6 +33,7 @@ async fn postgres_round_trip() {
         .await
         .expect("create device");
     let messages = vec![NewMessageRecord {
+        sender_device_pk: device_pk,
         client_id: Some("pg-client-id".to_string()),
         content_type: "text".to_string(),
         sender_key_id: None,

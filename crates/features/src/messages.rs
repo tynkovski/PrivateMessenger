@@ -385,6 +385,7 @@ async fn send_inner(
             .clone()
             .unwrap_or_else(|| "text".to_string());
         prepared.push(NewMessageRecord {
+            sender_device_pk: auth.device_pk,
             client_id: new_message.client_id.clone(),
             content_type,
             sender_key_id: new_message.sender_key_id.clone(),

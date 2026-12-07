@@ -540,6 +540,13 @@ device pair) and sends `envelopes`:
   ciphertext in every envelope.
 - `MessageDto.ciphertext` in every response is the ciphertext for the calling
   device.
+- `MessageDto.sender_device_id` is the external `device_id` of the device that
+  created the message. Recipients use it to address the sender's Signal session
+  when decrypting, instead of guessing among the sender's devices. It is `null`
+  for messages created before the field existed and for messages whose authoring
+  device was later deleted, so clients must keep a fallback that tries every
+  device of `sender_id`. A chunked retry with the same `client_id` never changes
+  it.
 - `(chat_id, client_id)` is unique: retries return the existing message and do
   not broadcast twice. Repeating the POST with the same `client_id` **appends**
   envelopes to the same message, so a large group can be delivered in chunks

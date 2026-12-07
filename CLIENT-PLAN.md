@@ -634,7 +634,8 @@ cargo run -p cli -- --profile alice chat <chat_id>
 
 ```json
 {
-  "id": 42, "chat_id": 7, "sender_id": 1, "client_id": "<uuid>",
+  "id": 42, "chat_id": 7, "sender_id": 1, "sender_device_id": null,
+  "client_id": "<uuid>",
   "ciphertext": "<base64>", "content_type": "text", "sender_key_id": null,
   "reply_to": null, "status": null, "comment_on": null, "comment_count": 0,
   "attachments": [], "reactions": [],
