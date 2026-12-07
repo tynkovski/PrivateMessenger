@@ -139,7 +139,7 @@ async fn detail_for(
         .iter()
         .map(|member| member_dto(member, viewer, state.hub.is_online(member.user_id)))
         .collect();
-    let last_message = render_last_message(state, chat.id, since, device_pk).await?;
+    let last_message = render_last_message(state, chat.id, since, device_pk, viewer).await?;
     Ok(chat_detail_dto(
         chat,
         role,
@@ -296,7 +296,7 @@ pub async fn list(
         .last_messages_for_chats(&ids, auth.user.id, auth.device_pk)
         .await?;
     let mut last_by_chat: HashMap<i64, _> = HashMap::new();
-    for message in render_messages(&state, last_rows, auth.device_pk).await? {
+    for message in render_messages(&state, last_rows, auth.device_pk, auth.user.id).await? {
         last_by_chat.insert(message.chat_id, message);
     }
     let response = rows

@@ -366,6 +366,18 @@ impl MessageRow {
     }
 }
 
+/// Delivery/read progress for one message, aggregated across distinct
+/// recipient users (the sender is never counted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiptCounts {
+    /// Number of distinct recipient users addressed by the message.
+    pub recipients: i64,
+    /// Recipient users with at least one acknowledged device.
+    pub delivered: i64,
+    /// Recipient users with a visible read receipt (privacy-aware).
+    pub read: i64,
+}
+
 /// A sealed-sender envelope queued for one recipient device.
 ///
 /// There is intentionally no `sender_id` (or even `chat_id`) column: the server

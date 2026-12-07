@@ -104,7 +104,8 @@ PostgreSQL и TURN включаются профилями Compose, см.
 
 - аккаунты, логин, refresh-токены, блокировки;
 - личные чаты, группы, каналы и Discord-подобные guild-серверы;
-- сообщения: ответы, редактирование, пины, реакции, комментарии;
+- сообщения: ответы, редактирование, пины, реакции, комментарии, статусы
+  доставки и прочтения (`sent`/`delivered`/`read`);
 - файлы и аватары;
 - realtime: WebSocket, typing, звонки (signalling) и TURN;
 - E2EE: device keys, prekey-бандлы (X3DH/PQXDH), sender keys, sealed sender;

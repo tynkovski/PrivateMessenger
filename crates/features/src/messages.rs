@@ -4,15 +4,15 @@ use crate::auth::Auth;
 use crate::chats::{load_chat, require_member};
 use crate::error::{AppError, Result};
 use crate::events::{self, broadcast_chat};
-use crate::render::{render_message, render_messages};
+use crate::render::{render_message, render_messages, status_from_counts};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use messenger_api::{
-    EditMessageRequest, MessageDto, MessageEnvelopeInput, MessagePageQuery, MessagesResponse,
-    NewMessage, SendMessagesRequest,
+    EditMessageRequest, MessageAckRequest, MessageDto, MessageEnvelopeInput, MessagePageQuery,
+    MessagesResponse, NewMessage, SendMessagesRequest,
 };
 use messenger_domain::{
     DEFAULT_PAGE_SIZE, MAX_DEVICE_ID_LEN, MAX_MESSAGE_ENVELOPES, MAX_PAGE_SIZE,
@@ -33,6 +33,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/chats/{id}/messages/{message_id}/comments",
             get(list_comments).post(add_comment),
         )
+        .route("/v1/messages/receipts", post(receipts))
         .route("/v1/messages/{id}", patch(edit).delete(delete_message))
         .route("/v1/messages/{id}/pin", post(pin).delete(unpin))
         .route("/v1/messages/{id}/ack", post(ack))
@@ -410,7 +411,7 @@ async fn send_inner(
             rows.push(row);
         }
     }
-    let messages = render_messages(state, rows, auth.device_pk).await?;
+    let messages = render_messages(state, rows, auth.device_pk, auth.user.id).await?;
 
     // Only devices that received a new envelope in this call are pushed. A
     // chunked group delivery (same client_id) or a retried request therefore
@@ -438,6 +439,11 @@ async fn send_inner(
             };
             let mut dto = base.clone();
             dto.ciphertext = ciphertext;
+            // `status` is author-facing; the author's other devices keep it,
+            // recipients get no aggregate status.
+            if *recipient_user_id != auth.user.id {
+                dto.status = None;
+            }
             let frame = if prepared_message.comment_on.is_some() {
                 events::comment_new(&dto)
             } else {
@@ -495,7 +501,7 @@ pub async fn list(
             rows.drain(0..excess);
         }
     }
-    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    let messages = render_messages(&state, rows, auth.device_pk, auth.user.id).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -555,7 +561,7 @@ pub async fn list_comments(
             rows.drain(0..excess);
         }
     }
-    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    let messages = render_messages(&state, rows, auth.device_pk, auth.user.id).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -628,7 +634,7 @@ pub async fn edit(
         .message_by_id(id)
         .await?
         .ok_or_else(|| AppError::NotFound("message not found".to_string()))?;
-    let dto = render_message(&state, row, auth.device_pk).await?;
+    let dto = render_message(&state, row, auth.device_pk, auth.user.id).await?;
     // Replace each addressed device's ciphertext.
     for envelope in &envelopes {
         if envelope.recipient_device_pk == auth.device_pk {
@@ -636,6 +642,9 @@ pub async fn edit(
         }
         let mut device_dto = dto.clone();
         device_dto.ciphertext = envelope.ciphertext.clone();
+        if envelope.recipient_user_id != auth.user.id {
+            device_dto.status = None;
+        }
         events::broadcast_user_device(
             &state,
             envelope.recipient_user_id,
@@ -736,20 +745,109 @@ pub async fn pins(
         .await?;
     let has_more = rows.len() as i64 > MAX_PINNED_MESSAGES;
     rows.truncate(MAX_PINNED_MESSAGES as usize);
-    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    let messages = render_messages(&state, rows, auth.device_pk, auth.user.id).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
+/// Upper bound on a single receipts batch; well above any realistic backlog.
+const MAX_RECEIPT_BATCH: usize = 500;
+
+fn dedupe_ids(ids: Vec<i64>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
+/// `POST /v1/messages/receipts`
+///
+/// Batched delivery/read acknowledgements for the current device. Each id is
+/// validated against the caller's visible history; unknown ids reject the whole
+/// batch. Status changes are pushed to the corresponding senders.
+pub async fn receipts(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(request): Json<MessageAckRequest>,
+) -> Result<StatusCode> {
+    let mut delivered = dedupe_ids(request.delivered);
+    let mut read = dedupe_ids(request.read);
+    // Honour the privacy flag: read receipts are never exposed when disabled.
+    // They still prove delivery, so downgrade them to plain delivery instead of
+    // dropping the acknowledgement entirely.
+    if !auth.user.privacy().read_receipts {
+        delivered.append(&mut read);
+        delivered = dedupe_ids(delivered);
+    }
+    if delivered.len() + read.len() > MAX_RECEIPT_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "at most {MAX_RECEIPT_BATCH} receipts per request"
+        )));
+    }
+    state.check_rate(
+        &format!("receipts:{}", auth.user.id),
+        state.settings.rate_write_per_min,
+        Duration::from_secs(60),
+    )?;
+    record_receipts(&state, &auth, &delivered, &read).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn record_receipts(
+    state: &AppState,
+    auth: &Auth,
+    delivered: &[i64],
+    read: &[i64],
+) -> Result<()> {
+    if delivered.is_empty() && read.is_empty() {
+        return Ok(());
+    }
+
+    // Validate every id against visible history before touching any state, so
+    // a bad id in the batch rejects it wholesale.
+    let mut messages = Vec::new();
+    let mut seen = HashSet::new();
+    for id in delivered.iter().chain(read.iter()) {
+        if !seen.insert(*id) {
+            continue;
+        }
+        let chat_id = message_chat_id(state, *id).await?;
+        let (message, _member) = require_visible_message(state, chat_id, *id, auth.user.id).await?;
+        messages.push(message);
+    }
+    let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
+
+    // Snapshot before the write so we only push actual transitions.
+    let before = state.store.receipt_counts(&ids).await?;
+    state
+        .store
+        .record_receipts(delivered, read, auth.user.id, auth.device_pk, now_ms())
+        .await?;
+    let after = state.store.receipt_counts(&ids).await?;
+
+    for message in &messages {
+        if message.sender_id == auth.user.id {
+            continue;
+        }
+        let old = status_from_counts(before.get(&message.id));
+        let new = status_from_counts(after.get(&message.id));
+        if old != new {
+            events::broadcast_user(
+                state,
+                message.sender_id,
+                events::message_receipt(message.chat_id, message.id, new),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `POST /v1/messages/{id}/ack`
+///
+/// Single-message delivery ack kept for E2EE clients; equivalent to one entry
+/// in [`receipts`].
 pub async fn ack(
     State(state): State<AppState>,
     auth: Auth,
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
-    let chat_id = message_chat_id(&state, id).await?;
-    require_visible_message(&state, chat_id, id, auth.user.id).await?;
-    state
-        .store
-        .ack_message(id, auth.user.id, auth.device_pk)
-        .await?;
+    record_receipts(&state, &auth, &[id], &[]).await?;
     Ok(StatusCode::NO_CONTENT)
 }

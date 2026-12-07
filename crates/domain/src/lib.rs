@@ -80,6 +80,38 @@ impl ChatKind {
     }
 }
 
+/// Aggregate delivery state of an outgoing message, as seen by its sender.
+///
+/// `Sent` means the server stored it, `Delivered` means every recipient user
+/// confirmed at least one device, and `Read` means every recipient user sent a
+/// read receipt. In multi-member chats this is the minimum across recipients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Sent,
+    Delivered,
+    Read,
+}
+
+impl MessageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageStatus::Sent => "sent",
+            MessageStatus::Delivered => "delivered",
+            MessageStatus::Read => "read",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sent" => Some(MessageStatus::Sent),
+            "delivered" => Some(MessageStatus::Delivered),
+            "read" => Some(MessageStatus::Read),
+            _ => None,
+        }
+    }
+}
+
 /// Kind of a Discord-style guild (server) channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

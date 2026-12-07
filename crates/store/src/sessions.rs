@@ -110,6 +110,7 @@ impl Store {
         }
         for statement in [
             "DELETE FROM message_acks WHERE device_pk = ?",
+            "DELETE FROM message_reads WHERE device_pk = ?",
             "DELETE FROM one_time_prekeys WHERE device_pk = ?",
             "DELETE FROM device_keys WHERE device_pk = ?",
             "DELETE FROM message_envelopes WHERE recipient_device_pk = ?",

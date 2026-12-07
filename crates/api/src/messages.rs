@@ -1,6 +1,7 @@
 //! Message and reaction DTOs.
 
 use crate::files::FileDto;
+use messenger_domain::MessageStatus;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +30,19 @@ pub struct NewMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessagesRequest {
     pub messages: Vec<NewMessage>,
+}
+
+/// Batch delivery/read acknowledgements from one device.
+///
+/// `delivered` marks messages that reached this device. `read` additionally
+/// marks them as read and implies delivery; it is ignored when the caller has
+/// disabled read receipts in their privacy settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageAckRequest {
+    #[serde(default)]
+    pub delivered: Vec<i64>,
+    #[serde(default)]
+    pub read: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +96,9 @@ pub struct MessageDto {
     pub content_type: String,
     pub sender_key_id: Option<String>,
     pub reply_to: Option<i64>,
+    /// Aggregate receipt state for a message the viewer sent. `null` for
+    /// messages sent by someone else (and for deleted messages).
+    pub status: Option<MessageStatus>,
     /// `Some(post_id)` when this message is a comment on a channel post.
     pub comment_on: Option<i64>,
     /// Number of non-deleted comments on this top-level post (0 for comments).

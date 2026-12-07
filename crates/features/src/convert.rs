@@ -4,7 +4,7 @@ use messenger_api::{
     ChannelInfoDto, ChatDetailDto, ChatDto, FileDto, MeDto, MemberDto, MessageDto, PrivacyDto,
     ReactionDto, UserDto,
 };
-use messenger_domain::{ChatKind, ChatRole, now_ms};
+use messenger_domain::{ChatKind, ChatRole, MessageStatus, now_ms};
 use messenger_store::{ChatListRow, ChatRow, FileRow, MemberRow, MessageRow, ReactionRow, UserRow};
 use std::collections::HashMap;
 
@@ -48,6 +48,7 @@ pub fn message_dto(
     attachments: Vec<FileDto>,
     reactions: Vec<ReactionDto>,
     comment_count: i64,
+    status: Option<MessageStatus>,
 ) -> MessageDto {
     let deleted = message.is_deleted();
     MessageDto {
@@ -63,6 +64,7 @@ pub fn message_dto(
         content_type: message.content_type.clone(),
         sender_key_id: message.sender_key_id.clone(),
         reply_to: message.reply_to,
+        status,
         comment_on: message.comment_on,
         comment_count: if message.is_comment() {
             0

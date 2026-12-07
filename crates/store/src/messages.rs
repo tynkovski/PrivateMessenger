@@ -1,6 +1,6 @@
 //! Messages, attachments, reactions, acks and the pending queue.
 
-use crate::models::{MessageAttachmentRow, MessageRow, ReactionRow};
+use crate::models::{MessageAttachmentRow, MessageRow, ReactionRow, ReceiptCounts};
 use crate::{Store, StoreError, placeholders};
 use std::collections::HashMap;
 
@@ -586,6 +586,104 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Records delivery and read receipts for one device in a single
+    /// transaction. A read receipt always implies delivery. Repeated receipts
+    /// are idempotent.
+    pub async fn record_receipts(
+        &self,
+        delivered: &[i64],
+        read: &[i64],
+        user_id: i64,
+        device_pk: i64,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        let ack_sql = self.sql(
+            "INSERT INTO message_acks (message_id, user_id, device_pk, acked_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id, device_pk) DO NOTHING",
+        );
+        let read_sql = self.sql(
+            "INSERT INTO message_reads (message_id, user_id, device_pk, read_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id, device_pk) DO NOTHING",
+        );
+        let mut tx = self.pool.begin().await?;
+        for message_id in delivered {
+            sqlx::query(&ack_sql)
+                .bind(message_id)
+                .bind(user_id)
+                .bind(device_pk)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for message_id in read {
+            sqlx::query(&ack_sql)
+                .bind(message_id)
+                .bind(user_id)
+                .bind(device_pk)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(&read_sql)
+                .bind(message_id)
+                .bind(user_id)
+                .bind(device_pk)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Delivery/read counts per message, counting each recipient user once and
+    /// excluding the sender's own envelopes. Read receipts disabled by a user's
+    /// privacy settings are not counted, so toggling the flag off hides past
+    /// reads from senders.
+    pub async fn receipt_counts(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<HashMap<i64, ReceiptCounts>, StoreError> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = placeholders(message_ids.len());
+        let query = format!(
+            "SELECT e.message_id, \
+                 COUNT(DISTINCT e.recipient_user_id) AS recipient_count, \
+                 COUNT(DISTINCT a.user_id) AS delivered_count, \
+                 COUNT(DISTINCT CASE WHEN ru.id IS NOT NULL THEN r.user_id END) AS read_count \
+             FROM message_envelopes e \
+             JOIN messages m ON m.id = e.message_id \
+             LEFT JOIN message_acks a ON a.message_id = e.message_id \
+                  AND a.user_id = e.recipient_user_id \
+             LEFT JOIN message_reads r ON r.message_id = e.message_id \
+                  AND r.user_id = e.recipient_user_id \
+             LEFT JOIN users ru ON ru.id = e.recipient_user_id \
+                  AND ru.privacy_read_receipts = 1 \
+             WHERE e.message_id IN ({list}) AND e.recipient_user_id <> m.sender_id \
+             GROUP BY e.message_id"
+        );
+        let sql = self.sql(&query);
+        let mut statement = sqlx::query_as::<sqlx::Any, (i64, i64, i64, i64)>(&sql);
+        for id in message_ids {
+            statement = statement.bind(*id);
+        }
+        let rows = statement.fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(message_id, recipients, delivered, read)| {
+                (
+                    message_id,
+                    ReceiptCounts {
+                        recipients,
+                        delivered,
+                        read,
+                    },
+                )
+            })
+            .collect())
     }
 
     pub async fn pending_messages(

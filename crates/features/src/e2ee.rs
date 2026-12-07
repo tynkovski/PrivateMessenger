@@ -349,7 +349,7 @@ pub async fn pending(
         .await?;
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let messages = render_messages(&state, rows, auth.device_pk).await?;
+    let messages = render_messages(&state, rows, auth.device_pk, auth.user.id).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 

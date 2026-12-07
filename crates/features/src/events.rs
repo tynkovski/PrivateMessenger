@@ -9,6 +9,7 @@ use messenger_api::{
     GuildChannelDto, GuildDto, GuildMemberDto, MemberDto, MessageDto, ReactionDto,
     SealedMessageDto, VoiceParticipantDto,
 };
+use messenger_domain::MessageStatus;
 use serde_json::{Value, json};
 
 /// Sends a frame to every member of a chat.
@@ -67,6 +68,17 @@ pub fn message_pinned(chat_id: i64, message_id: i64, pinned: bool) -> Value {
         "chat_id": chat_id,
         "message_id": message_id,
         "pinned": pinned,
+    })
+}
+
+/// Aggregate receipt status of a message changed. Sent to the message author
+/// (all of their devices), so ticks update without polling.
+pub fn message_receipt(chat_id: i64, message_id: i64, status: MessageStatus) -> Value {
+    json!({
+        "type": "message.receipt",
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "status": status,
     })
 }
 

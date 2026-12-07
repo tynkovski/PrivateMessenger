@@ -554,6 +554,20 @@ device pair) and sends `envelopes`:
 
 Response: `{"messages":[MessageDto...],"has_more":false}`.
 
+Every `MessageDto` carries `status`:
+
+| Status | Meaning |
+|---|---|
+| `sent` | stored by the server |
+| `delivered` | every recipient user acknowledged at least one device |
+| `read` | every recipient user sent a read receipt |
+
+`status` is `null` for messages sent by someone else and for deleted
+messages. In groups and channels it is the **minimum across recipients**
+(`read` only when everyone read, otherwise `delivered` only when everyone
+delivered). Recipients are counted per user, so one device is enough; the
+sender's own envelopes are never counted.
+
 ### GET /v1/chats/{id}/messages
 
 Query: `limit` (default 50, max 100) and **either** `before=<id>` (older page)
@@ -587,15 +601,34 @@ Sender or moderator/admin/owner. Soft-deletes and broadcasts `message.deleted`.
 
 Moderator and above. Pins appear in `GET /v1/chats/{id}/pins` (max 100).
 
+### POST /v1/messages/receipts
+
+Batched delivery/read acknowledgements for the **current device**:
+
+```json
+{"delivered":[41,42],"read":[41]}
+```
+
+- `delivered` marks messages that reached this device.
+- `read` marks messages as read and implies delivery.
+- Returns `204`. At most 500 ids per request. Every id is validated against
+your visible history first, so an unknown id rejects the whole batch (`404`)
+and nothing is applied.
+- When your `privacy.read_receipts` is `false`, `read` ids are downgraded to
+plain `delivered` and are never exposed to senders.
+- Each status transition pushes `message.receipt` to the message author over
+WebSocket (all of their devices).
+
 ### POST /v1/messages/{id}/ack
 
 Marks a message delivered for the **current device**; consumed by the E2EE
-pending queue.
+pending queue. Equivalent to `POST /v1/messages/receipts` with
+`{"delivered":[id]}`.
 
-Message-scoped actions (`edit`, `delete`, `pin`/`unpin`, `ack`, `reply_to` and
-reactions) treat messages from before your group/channel join time as missing
-(`404`), just like the message list does. In channels, only posts can be pinned;
-pin a comment returns `400`.
+Message-scoped actions (`edit`, `delete`, `pin`/`unpin`, `ack`, `receipts`,
+`reply_to` and reactions) treat messages from before your group/channel join
+time as missing (`404`), just like the message list does. In channels, only
+posts can be pinned; pin a comment returns `400`.
 
 ## Reactions
 
@@ -915,6 +948,7 @@ Server frames:
 | `message.edited` | `message` |
 | `message.deleted` | `chat_id`, `message_id` |
 | `message.pinned` | `chat_id`, `message_id`, `pinned` |
+| `message.receipt` | `chat_id`, `message_id`, `status` (`sent`/`delivered`/`read`) |
 | `reaction.updated` | `chat_id`, `message_id`, `reactions` |
 | `chat.new` | `chat` |
 | `chat.updated` | `chat_id`, `title`, `avatar_id` |
