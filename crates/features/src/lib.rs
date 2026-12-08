@@ -13,6 +13,7 @@ pub mod messages;
 pub mod meta;
 pub mod moderation;
 pub mod presence;
+pub mod push;
 pub mod ratelimit;
 pub mod reactions;
 pub mod render;
@@ -25,7 +26,7 @@ pub mod ws;
 
 pub use error::{AppError, Result};
 pub use router::build;
-pub use settings::Settings;
+pub use settings::{PushProvider, Settings};
 pub use state::AppState;
 
 use messenger_domain::{normalize_username, validate_password};

@@ -33,6 +33,14 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/auth/sessions/{id}", delete(revoke_session))
 }
 
+/// Drops push tokens of devices that no longer have an active session, so a
+/// revoked/lost device stops receiving notifications.
+async fn prune_push_tokens(state: &AppState, user_id: i64) {
+    if let Err(error) = state.store.delete_orphaned_push_tokens(user_id).await {
+        tracing::warn!(%error, user_id, "cannot prune push tokens");
+    }
+}
+
 fn check_auth_rate(state: &AppState, ip: Option<IpAddr>) -> Result<()> {
     let key = format!(
         "auth:{}",
@@ -231,6 +239,7 @@ async fn refresh(
                     .store
                     .revoke_session(session.user_id, session.id)
                     .await?;
+                prune_push_tokens(&state, session.user_id).await;
                 let offline =
                     state
                         .hub
@@ -281,6 +290,7 @@ async fn refresh(
             .store
             .revoke_session(session.user_id, session.id)
             .await?;
+        prune_push_tokens(&state, session.user_id).await;
         let offline = state
             .hub
             .close_session(session.id, 1001, "refresh token reuse detected");
@@ -309,6 +319,7 @@ async fn logout(State(state): State<AppState>, auth: Auth) -> Result<StatusCode>
         .store
         .revoke_session(auth.user.id, auth.session.id)
         .await?;
+    prune_push_tokens(&state, auth.user.id).await;
     let offline = state.hub.close_session(auth.session.id, 1000, "logged out");
     crate::presence::announce_offline(&state, offline).await;
     Ok(StatusCode::NO_CONTENT)
@@ -337,6 +348,7 @@ async fn revoke_session(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     state.store.revoke_session(auth.user.id, id).await?;
+    prune_push_tokens(&state, auth.user.id).await;
     let offline = state.hub.close_session(id, 1000, "session revoked");
     crate::presence::announce_offline(&state, offline).await;
     Ok(StatusCode::NO_CONTENT)
@@ -357,6 +369,7 @@ async fn revoke_all(
         .store
         .revoke_all_sessions(auth.user.id, except)
         .await?;
+    prune_push_tokens(&state, auth.user.id).await;
     if keep_current {
         if state
             .hub

@@ -89,6 +89,14 @@ pub struct MyDeviceRow {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PushTokenRow {
+    pub user_id: i64,
+    pub device_pk: i64,
+    pub provider: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SessionAuthRow {
     pub id: i64,
     pub user_id: i64,

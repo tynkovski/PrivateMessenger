@@ -9,7 +9,8 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use messenger_api::{
-    BlockedUserDto, MeDto, MyDeviceDto, PrivacyRequest, SearchQuery, UpdateMeRequest, UserDto,
+    BlockedUserDto, MeDto, MyDeviceDto, PrivacyRequest, RegisterPushTokenRequest, SearchQuery,
+    UpdateMeRequest, UserDto,
 };
 use messenger_domain::{
     DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, clamp_limit, now_ms, validate_bio,
@@ -24,6 +25,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/users/me/privacy", put(update_privacy))
         .route("/v1/me/devices", get(my_devices))
         .route("/v1/me/devices/{device_id}", delete(delete_device))
+        .route(
+            "/v1/me/push-token",
+            put(register_push_token).delete(unregister_push_token),
+        )
         .route("/v1/users/search", get(search))
         .route("/v1/users/blocks", get(list_blocks))
         .route("/v1/users/{id}", get(get_user))
@@ -105,6 +110,50 @@ pub async fn delete_device(
     {
         crate::presence::announce(&state, auth.user.id, false).await;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Binds a push token/topic to the device behind the current session.
+pub async fn register_push_token(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(request): Json<RegisterPushTokenRequest>,
+) -> Result<StatusCode> {
+    state.check_rate(
+        &format!("push-token:{}", auth.user.id),
+        state.settings.rate_push_token_per_min,
+        Duration::from_secs(60),
+    )?;
+    if !state.push.is_enabled() {
+        return Err(AppError::Unavailable(
+            "push notifications are disabled".to_string(),
+        ));
+    }
+    let (provider, token) = state
+        .push
+        .validate_registration(request.provider.as_deref(), &request.token)
+        .map_err(AppError::BadRequest)?;
+    state
+        .store
+        .upsert_push_token(auth.user.id, auth.device_pk, &provider, &token)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stops push delivery to the current device.
+pub async fn unregister_push_token(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<StatusCode> {
+    state.check_rate(
+        &format!("push-token:{}", auth.user.id),
+        state.settings.rate_push_token_per_min,
+        Duration::from_secs(60),
+    )?;
+    state
+        .store
+        .delete_push_token(auth.user.id, auth.device_pk)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

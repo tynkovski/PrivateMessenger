@@ -58,6 +58,14 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<HealthDto>> {
 
 pub async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     let turn_enabled = state.settings.turn_secret.is_some() && !state.settings.turn_urls.is_empty();
+    // FCM can show a provider-generated fallback; ntfy topic mode shows a
+    // generic text and UnifiedPush endpoints receive the raw data payload.
+    let push_data_only =
+        !(state.push.provider_name() == "fcm" && state.settings.push_fallback_notification);
+    // ntfy clients need the server URL to subscribe to a topic.
+    let push_endpoint = (state.push.provider_name() == "ntfy")
+        .then(|| state.settings.ntfy_url.clone())
+        .flatten();
     Json(json!({
         "name": "messenger",
         "version": version(),
@@ -97,6 +105,12 @@ pub async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         },
         "turn": { "enabled": turn_enabled },
         "e2ee": { "opaque_server": true, "client_crypto_required": true },
+        "push": {
+            "enabled": state.push.is_enabled(),
+            "provider": state.push.provider_name(),
+            "endpoint": push_endpoint,
+            "data_only": push_data_only,
+        },
         "sealed_sender": {
             "enabled": state.settings.sealed_sender_enabled,
             "sender_certificate_ttl_seconds": state.settings.sealed_sender_cert_ttl_secs,

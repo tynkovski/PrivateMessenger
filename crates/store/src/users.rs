@@ -173,6 +173,7 @@ impl Store {
             "DELETE FROM message_reads WHERE user_id = ?",
             "DELETE FROM device_keys WHERE user_id = ?",
             "DELETE FROM one_time_prekeys WHERE user_id = ?",
+            "DELETE FROM push_tokens WHERE user_id = ?",
             "DELETE FROM devices WHERE user_id = ?",
             "DELETE FROM chat_members WHERE user_id = ?",
             "DELETE FROM guild_members WHERE user_id = ?",

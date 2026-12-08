@@ -299,6 +299,18 @@ pub async fn send(
         events::broadcast_user(&state, recipient.id, events::sealed_new(&dto));
     }
 
+    // Devices that just received a new sealed envelope are woken with a
+    // generic data push when they have no live WebSocket.
+    let push_devices: Vec<i64> = outcomes
+        .iter()
+        .zip(inserts.iter())
+        .filter(|(outcome, _)| outcome.created)
+        .map(|(_, insert)| insert.recipient_device_pk)
+        .collect();
+    state
+        .push
+        .spawn_notify_sealed(&state, recipient.id, push_devices);
+
     Ok(StatusCode::ACCEPTED)
 }
 

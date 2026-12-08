@@ -122,6 +122,19 @@ impl Hub {
             .unwrap_or(false)
     }
 
+    /// Whether a specific device has at least one live WebSocket. Pushes are
+    /// skipped for devices that already receive the frame in real time.
+    pub fn is_device_online(&self, user_id: i64, device_pk: i64) -> bool {
+        self.inner
+            .get(&user_id)
+            .map(|connections| {
+                connections
+                    .iter()
+                    .any(|connection| connection.device_pk == device_pk)
+            })
+            .unwrap_or(false)
+    }
+
     /// Sends a frame to every connection of a single user.
     ///
     /// Connections whose queue is full or closed are dropped, which shuts the

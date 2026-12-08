@@ -26,6 +26,14 @@ tokio-util = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }
 http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+url = { workspace = true }
+form_urlencoded = { workspace = true }
 ipnet = { workspace = true }
 thiserror = { workspace = true }
 dashmap = { workspace = true }
@@ -37,5 +45,4 @@ messenger-crypto = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
-http-body-util = "0.1"
 tempfile = { workspace = true }

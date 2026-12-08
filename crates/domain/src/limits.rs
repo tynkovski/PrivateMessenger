@@ -38,6 +38,8 @@ pub const MAX_PINNED_MESSAGES: i64 = 100;
 
 pub const MAX_CLIENT_ID_LEN: usize = 128;
 pub const MAX_DEVICE_ID_LEN: usize = 128;
+pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
+pub const MAX_PUSH_PROVIDER_LEN: usize = 32;
 pub const MAX_DEVICE_NAME_CHARS: usize = 64;
 pub const MAX_CONTENT_TYPE_LEN: usize = 32;
 pub const MAX_SENDER_KEY_ID_LEN: usize = 256;

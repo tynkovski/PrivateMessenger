@@ -44,6 +44,7 @@ Capability document (excerpt):
     "padding_buckets": [4096, 8192, "..."]
   },
   "reactions": ["❤", "👍", "..."],
+  "push": {"enabled": false, "provider": "none", "endpoint": null, "data_only": true},
   "turn": {"enabled": false},
   "e2ee": {"opaque_server": true, "client_crypto_required": true}
 }
@@ -151,6 +152,44 @@ Removes one of your **non-current** devices and all of its material (sessions,
 E2EE keys, prekeys, sender keys, acks, envelope copies and sealed messages).
 Returns `204`; `400` for the current device (use logout instead), `404` if the
 device is unknown.
+
+### PUT /v1/me/push-token
+
+Registers (or replaces) the push token/topic of the **current device**. The
+device is taken from the access token, so one device can only hold one token.
+`provider` must match the server's active backend (`fcm` or `ntfy`).
+
+```json
+// FCM
+{"provider": "fcm", "token": "<fcm-registration-token>"}
+
+// ntfy topic
+{"provider": "ntfy", "token": "my-random-topic"}
+
+// ntfy UnifiedPush endpoint
+{"provider": "ntfy", "token": "https://ntfy.example.com/up/..."}
+```
+
+Returns `204`. `provider` is optional and defaults to the active backend. An
+empty/oversized token, a mismatched provider, or an ntfy endpoint on another
+origin is a `400`; when push is disabled (`PUSH_PROVIDER=none`) the endpoint
+returns `503`.
+
+### DELETE /v1/me/push-token
+
+Stops push delivery to the current device. Returns `204`. Tokens are also
+removed on logout/session revocation when the device has no active sessions, on
+device deletion, on account deletion, and when the provider reports the
+token/topic as unregistered.
+
+Push payloads are data-only (no message text):
+
+```json
+{"type":"message.new","chat_id":"42","message_id":"1001",
+ "sender_id":"7","created_at":"1730000000000"}
+```
+
+See [push.md](push.md) for the full payload list and Android integration guide.
 
 ### PATCH /v1/users/me
 

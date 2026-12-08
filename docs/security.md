@@ -68,9 +68,13 @@ This is a backend MVP, not an audited product.
 - Identity-key changes are not pinned; clients must verify safety numbers.
 - Sealed delivery is not subscribed to server-side block lists or membership:
   recipients must validate the sender certificate and filter client-side.
+- Push notifications go through the configured provider (Google FCM or a
+  self-hosted ntfy), which learns delivery metadata (destination token/topic,
+  timing). Payloads contain no message text; FCM fallback notifications and
+  ntfy topic mode display a generic "New message" string chosen by the server.
 - No third-party audit or fuzzing yet. CI runs `cargo test`, `cargo clippy`
-  and `rustsec/audit-check` (`cargo-audit`); push and password change/2FA are
-  still out of scope.
+  and `rustsec/audit-check` (`cargo-audit`); password change/2FA are still out
+  of scope.
 
 The reference client uses `libsignal`, but do not describe this deployment as
 "Signal-level" until the full stack has been audited.

@@ -108,11 +108,13 @@ PostgreSQL и TURN включаются профилями Compose, см.
   доставки и прочтения (`sent`/`delivered`/`read`);
 - файлы и аватары;
 - realtime: WebSocket, typing, звонки (signalling) и TURN;
+- push-уведомления Android через FCM или self-hosted ntfy (data-only, без раскрытия содержимого);
 - E2EE: device keys, prekey-бандлы (X3DH/PQXDH), sender keys, sealed sender;
 - модерация: админы, mutes, kicks/bans.
 
 Подробности про каналы и guild'ы — [docs/features.md](docs/features.md).
-Пока не сделано: HTTP/3, gRPC, push-уведомления (FCM/APNs).
+Push (FCM/ntfy) и гайд по Android — [docs/push.md](docs/push.md).
+Пока не сделано: HTTP/3, gRPC, APNs.
 
 ## Продакшен
 

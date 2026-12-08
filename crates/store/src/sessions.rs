@@ -115,6 +115,7 @@ impl Store {
             "DELETE FROM device_keys WHERE device_pk = ?",
             "DELETE FROM message_envelopes WHERE recipient_device_pk = ?",
             "DELETE FROM sealed_messages WHERE recipient_device_pk = ?",
+            "DELETE FROM push_tokens WHERE device_pk = ?",
         ] {
             sqlx::query(&self.sql(statement))
                 .bind(device_pk)

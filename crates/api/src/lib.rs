@@ -12,6 +12,7 @@ mod e2ee;
 mod files;
 mod guilds;
 mod messages;
+mod push;
 mod sealed;
 mod users;
 
@@ -24,5 +25,6 @@ pub use e2ee::*;
 pub use files::*;
 pub use guilds::*;
 pub use messages::*;
+pub use push::*;
 pub use sealed::*;
 pub use users::*;

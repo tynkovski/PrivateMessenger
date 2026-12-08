@@ -4,6 +4,7 @@ use crate::auth::Auth;
 use crate::chats::{load_chat, require_member};
 use crate::error::{AppError, Result};
 use crate::events::{self, broadcast_chat};
+use crate::push::NewMessagePush;
 use crate::render::{render_message, render_messages, status_from_counts};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -426,6 +427,7 @@ async fn send_inner(
         let Some(base) = by_id.get(&outcome.id) else {
             continue;
         };
+        let mut pushed_devices = Vec::new();
         for (recipient_user_id, device_pk) in &outcome.new_envelopes {
             if *device_pk == auth.device_pk {
                 continue;
@@ -451,7 +453,44 @@ async fn send_inner(
                 events::message_new_single(&dto)
             };
             events::broadcast_user_device(state, *recipient_user_id, *device_pk, frame);
+            pushed_devices.push((*recipient_user_id, *device_pk));
         }
+
+        if pushed_devices.is_empty() || !state.push.is_enabled() {
+            continue;
+        }
+        // Comments are only pushed to the post author and the author of the
+        // comment being replied to; notifying every channel subscriber for
+        // every comment would be far too noisy.
+        let only_user_ids = if let Some(post_id) = prepared_message.comment_on {
+            let mut users = Vec::new();
+            if let Some(post) = state.store.message_by_id(post_id).await? {
+                users.push(post.sender_id);
+            }
+            if let Some(reply_id) = prepared_message.reply_to
+                && let Some(reply) = state.store.message_by_id(reply_id).await?
+            {
+                users.push(reply.sender_id);
+            }
+            users.sort_unstable();
+            users.dedup();
+            Some(users)
+        } else {
+            None
+        };
+        state.push.spawn_notify_new_message(
+            state,
+            NewMessagePush {
+                chat_id,
+                message_id: base.id,
+                sender_id: auth.user.id,
+                created_at: base.created_at,
+                comment_on: prepared_message.comment_on,
+                reply_to: prepared_message.reply_to,
+                devices: pushed_devices,
+                only_user_ids,
+            },
+        );
     }
 
     Ok(Json(MessagesResponse {

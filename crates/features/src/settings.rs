@@ -3,6 +3,34 @@
 use ipnet::IpNet;
 use std::path::PathBuf;
 
+/// Active push delivery backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PushProvider {
+    #[default]
+    None,
+    Fcm,
+    Ntfy,
+}
+
+impl PushProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PushProvider::None => "none",
+            PushProvider::Fcm => "fcm",
+            PushProvider::Ntfy => "ntfy",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some(PushProvider::None),
+            "fcm" => Some(PushProvider::Fcm),
+            "ntfy" => Some(PushProvider::Ntfy),
+            _ => None,
+        }
+    }
+}
+
 /// Runtime configuration, read from the environment (see plan §12).
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -58,6 +86,21 @@ pub struct Settings {
     pub sealed_message_retention_secs: i64,
     pub deleted_message_retention_secs: i64,
     pub ws_ticket_ttl: i64,
+    pub push_provider: PushProvider,
+    pub fcm_project_id: Option<String>,
+    pub fcm_service_account_file: Option<PathBuf>,
+    pub fcm_service_account_json: Option<String>,
+    pub fcm_endpoint: String,
+    pub ntfy_url: Option<String>,
+    pub ntfy_token: Option<String>,
+    pub ntfy_priority: i64,
+    pub ntfy_tags: Vec<String>,
+    pub push_fallback_notification: bool,
+    pub push_android_channel_id: Option<String>,
+    pub push_ttl_secs: i64,
+    pub push_max_recipients: i64,
+    pub push_max_concurrency: usize,
+    pub rate_push_token_per_min: u32,
 }
 
 impl Default for Settings {
@@ -115,6 +158,21 @@ impl Default for Settings {
             sealed_message_retention_secs: 604_800,
             deleted_message_retention_secs: 2_592_000,
             ws_ticket_ttl: 60,
+            push_provider: PushProvider::None,
+            fcm_project_id: None,
+            fcm_service_account_file: None,
+            fcm_service_account_json: None,
+            fcm_endpoint: "https://fcm.googleapis.com".to_string(),
+            ntfy_url: None,
+            ntfy_token: None,
+            ntfy_priority: 3,
+            ntfy_tags: Vec::new(),
+            push_fallback_notification: false,
+            push_android_channel_id: None,
+            push_ttl_secs: 3_600,
+            push_max_recipients: 500,
+            push_max_concurrency: 8,
+            rate_push_token_per_min: 60,
         }
     }
 }
@@ -244,6 +302,47 @@ impl Settings {
             settings.deleted_message_retention_secs,
         )?;
         settings.ws_ticket_ttl = parse_number("WS_TICKET_TTL_SECONDS", settings.ws_ticket_ttl)?;
+        // Push is opt-in: an unset or empty `PUSH_PROVIDER` always means
+        // `none`. FCM/ntfy must be selected explicitly. The old `PUSH_ENABLED`
+        // flag is deliberately ignored so it cannot enable FCM by accident.
+        settings.push_provider = match optional("PUSH_PROVIDER") {
+            Some(value) => PushProvider::parse(&value).ok_or_else(|| {
+                format!("PUSH_PROVIDER must be one of: none, fcm, ntfy (got {value})")
+            })?,
+            None => {
+                if optional("PUSH_ENABLED").is_some() {
+                    tracing::warn!("PUSH_ENABLED is ignored; set PUSH_PROVIDER=fcm to enable FCM");
+                }
+                PushProvider::None
+            }
+        };
+        settings.fcm_project_id = optional("FCM_PROJECT_ID");
+        settings.fcm_service_account_file = optional("FCM_SERVICE_ACCOUNT_FILE").map(PathBuf::from);
+        settings.fcm_service_account_json = optional("FCM_SERVICE_ACCOUNT_JSON");
+        if let Some(value) = optional("FCM_ENDPOINT") {
+            settings.fcm_endpoint = value;
+        }
+        settings.ntfy_url = optional("NTFY_URL");
+        settings.ntfy_token = optional("NTFY_TOKEN");
+        settings.ntfy_priority = parse_number("NTFY_PRIORITY", settings.ntfy_priority)?;
+        let ntfy_tags = split_list("NTFY_TAGS");
+        if !ntfy_tags.is_empty() {
+            settings.ntfy_tags = ntfy_tags;
+        }
+        settings.push_fallback_notification = parse_bool(
+            "PUSH_FALLBACK_NOTIFICATION",
+            settings.push_fallback_notification,
+        )?;
+        settings.push_android_channel_id = optional("PUSH_ANDROID_CHANNEL_ID");
+        settings.push_ttl_secs = parse_number("PUSH_TTL_SECONDS", settings.push_ttl_secs)?;
+        settings.push_max_recipients =
+            parse_number("PUSH_MAX_RECIPIENTS", settings.push_max_recipients)?;
+        settings.push_max_concurrency =
+            parse_number("PUSH_MAX_CONCURRENCY", settings.push_max_concurrency)?;
+        settings.rate_push_token_per_min = parse_number(
+            "RATE_LIMIT_PUSH_TOKEN_PER_MIN",
+            settings.rate_push_token_per_min,
+        )?;
         Ok(settings)
     }
 }
@@ -289,4 +388,18 @@ fn split_list(name: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_provider_defaults_to_none() {
+        assert_eq!(Settings::default().push_provider, PushProvider::None);
+        assert_eq!(PushProvider::default(), PushProvider::None);
+        assert_eq!(PushProvider::parse("none"), Some(PushProvider::None));
+        assert_eq!(PushProvider::parse("fcm"), Some(PushProvider::Fcm));
+        assert_eq!(PushProvider::parse("ntfy"), Some(PushProvider::Ntfy));
+    }
 }

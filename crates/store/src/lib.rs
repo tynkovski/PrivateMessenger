@@ -10,6 +10,7 @@ mod files;
 mod guilds;
 mod messages;
 mod models;
+mod push;
 mod sealed;
 mod sessions;
 mod users;

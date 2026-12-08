@@ -53,6 +53,13 @@ mime = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 bytes = "1"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
+url = "2"
+form_urlencoded = "1"
 ipnet = "2"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

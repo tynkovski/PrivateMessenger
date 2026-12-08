@@ -2,6 +2,7 @@
 
 use crate::auth::Auth;
 use crate::error::{AppError, Result};
+use crate::push::PushService;
 use crate::ratelimit::RateLimiter;
 use crate::settings::Settings;
 use dashmap::DashMap;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub voice: Arc<DashMap<(i64, i64), VoiceParticipant>>,
     /// Root/signer keys used to mint sealed-sender certificates.
     pub sealed: Arc<SealedSenderKeys>,
+    /// FCM push delivery (disabled unless configured).
+    pub push: Arc<PushService>,
 }
 
 impl AppState {
@@ -59,6 +62,7 @@ impl AppState {
             SealedSenderKeys::derive(&settings.secret_key)
                 .expect("deriving sealed-sender keys from a 32-byte seed cannot fail"),
         );
+        let push = Arc::new(PushService::from_settings(&settings));
         Self {
             store: Arc::new(store),
             hub,
@@ -67,6 +71,7 @@ impl AppState {
             ws_tickets: Arc::new(DashMap::new()),
             voice: Arc::new(DashMap::new()),
             sealed,
+            push,
         }
     }
 

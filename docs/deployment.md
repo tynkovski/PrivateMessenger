@@ -39,6 +39,60 @@ docker compose --profile turn up -d
 Сервер отдаёт `/v1/calls/turn-credentials`; если `TURN_SECRET`/`TURN_URLS`
 пустые — отвечает `503`, а capability-документ сообщает `turn.enabled=false`.
 
+## Push (FCM / ntfy)
+
+Бэкенд выбирается через `PUSH_PROVIDER=none|fcm|ntfy` (по умолчанию `none`).
+Push включается только явно; старый `PUSH_ENABLED` игнорируется.
+
+### FCM
+
+Нужен JSON-ключ service account:
+
+```sh
+# в .env
+PUSH_PROVIDER=fcm
+FCM_PROJECT_ID=my-firebase-project
+FCM_SERVICE_ACCOUNT_FILE=/etc/messenger/fcm-service-account.json
+# или FCM_SERVICE_ACCOUNT_JSON='{"type":"service_account",...}'
+PUSH_FALLBACK_NOTIFICATION=false   # data-only; true — системная заглушка
+```
+
+```sh
+install -d -m 0700 /etc/messenger
+install -m 0600 fcm-service-account.json /etc/messenger/fcm-service-account.json
+```
+
+В Docker смонтируй файл ключа read-only:
+
+```yaml
+volumes:
+  - ./secrets/fcm-service-account.json:/etc/messenger/fcm-service-account.json:ro
+```
+
+### ntfy
+
+Без Google: сервер публикует события в self-hosted ntfy.
+
+```sh
+# в .env
+PUSH_PROVIDER=ntfy
+NTFY_URL=https://ntfy.example.com
+NTFY_TOKEN=tk_xxxxxxxxxxxxxxxx   # если на ntfy включена авторизация
+NTFY_PRIORITY=3
+NTFY_TAGS=speech_balloon
+```
+
+Клиент регистрирует либо топик (`my-random-topic`), либо UnifiedPush-endpoint
+(`https://ntfy.example.com/up/...`). Эндпоинт обязан быть на том же
+scheme/host/port, что и `NTFY_URL`.
+
+Если конфигурация выбранного провайдера неверна, сервер пишет ошибку в лог и
+продолжает работу без push. Что уходит в push, как зарегистрировать токен и как
+принять уведомления в Android — [push.md](push.md).
+
+Для ntfy за reverse proxy не забудь разрешить публикацию/подписку и, при
+необходимости, пробросить `Authorization`.
+
 ## TLS
 
 Два варианта:
