@@ -152,10 +152,11 @@ pub fn member_dto(member: &MemberRow, viewer: i64, online: bool) -> MemberDto {
     let muted_until = member
         .muted_until
         .filter(|until| *until > now && *until != i64::MAX);
+    let (username, display_name) = member_names(member);
     MemberDto {
         user_id: member.user_id,
-        username: member.username.clone(),
-        display_name: member.display_name.clone(),
+        username,
+        display_name,
         avatar_id: if member.privacy_avatar != 0 || is_self {
             member.avatar_id
         } else {
@@ -171,6 +172,30 @@ pub fn member_dto(member: &MemberRow, viewer: i64, online: bool) -> MemberDto {
             false
         },
     }
+}
+
+/// Direct-chat titles are derived from a member's `username` (falling back to
+/// `display_name`), so an incomplete profile must never surface as blank. The
+/// username is guaranteed non-empty at registration, but legacy/imported rows
+/// may still be incomplete; resolve a deterministic fallback instead.
+fn member_names(member: &MemberRow) -> (String, String) {
+    let username = member.username.trim();
+    let display_name = member.display_name.trim();
+    let username = if username.is_empty() {
+        if display_name.is_empty() {
+            format!("user{}", member.user_id)
+        } else {
+            display_name.to_string()
+        }
+    } else {
+        username.to_string()
+    };
+    let display_name = if display_name.is_empty() {
+        username.clone()
+    } else {
+        display_name.to_string()
+    };
+    (username, display_name)
 }
 
 pub fn chat_list_dto(row: &ChatListRow, last_message: Option<MessageDto>) -> ChatDto {
@@ -252,6 +277,26 @@ mod tests {
             privacy_avatar,
             privacy_presence,
         }
+    }
+
+    #[test]
+    fn member_dto_fills_incomplete_profiles() {
+        let mut incomplete = member(1, 1);
+        incomplete.username = "  ".to_string();
+        incomplete.display_name = "Bob".to_string();
+        let dto = member_dto(&incomplete, 1, false);
+        assert_eq!(dto.username, "Bob");
+        assert_eq!(dto.display_name, "Bob");
+
+        incomplete.display_name = String::new();
+        let dto = member_dto(&incomplete, 1, false);
+        assert_eq!(dto.username, "user2");
+        assert_eq!(dto.display_name, "user2");
+
+        incomplete.username = "bob".to_string();
+        let dto = member_dto(&incomplete, 1, false);
+        assert_eq!(dto.username, "bob");
+        assert_eq!(dto.display_name, "bob");
     }
 
     #[test]

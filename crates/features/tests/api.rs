@@ -341,6 +341,62 @@ async fn outsiders_cannot_read_a_chat() {
 }
 
 #[tokio::test]
+async fn direct_chat_members_carry_peer_profile() {
+    let (router, _dir) = test_app().await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let (status, chat) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let chat_id = chat["id"].as_i64().unwrap();
+
+    // The recipient must see both participants with a usable profile; the
+    // client resolves the direct-chat title from the other member's username.
+    for token in [&alice, &bob] {
+        let (status, members) = call(
+            &router,
+            json_request(
+                "GET",
+                &format!("/v1/chats/{chat_id}/members"),
+                Some(token),
+                Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let members = members.as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        for member in members {
+            assert!(
+                member["username"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty()),
+                "member username must be non-empty: {member}"
+            );
+        }
+        let peer_id = if **token == alice { bob_id } else { alice_id };
+        let peer = members
+            .iter()
+            .find(|member| member["user_id"].as_i64() == Some(peer_id))
+            .expect("peer membership missing");
+        assert!(
+            peer["display_name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        );
+    }
+}
+
+#[tokio::test]
 async fn privacy_hides_users_from_search() {
     let (router, _dir) = test_app().await;
     let (alice, _) = register(&router, "alice").await;
