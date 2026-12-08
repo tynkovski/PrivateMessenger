@@ -6,7 +6,7 @@
 use crate::error::Result;
 use crate::state::AppState;
 use messenger_api::{
-    GuildChannelDto, GuildDto, GuildMemberDto, MemberDto, MessageDto, ReactionDto,
+    ChatDetailDto, GuildChannelDto, GuildDto, GuildMemberDto, MemberDto, MessageDto, ReactionDto,
     SealedMessageDto, VoiceParticipantDto,
 };
 use messenger_domain::MessageStatus;
@@ -101,23 +101,11 @@ pub fn sealed_new(message: &SealedMessageDto) -> Value {
 
 // ---------- chats ----------
 
-pub fn chat_created(
-    id: i64,
-    kind: &str,
-    title: &str,
-    owner_id: i64,
-    username: Option<&str>,
-) -> Value {
-    json!({
-        "type": "chat.new",
-        "chat": {
-            "id": id,
-            "kind": kind,
-            "title": title,
-            "owner_id": owner_id,
-            "username": username,
-        },
-    })
+/// A chat was created. Delivered to every member except the creator, with the
+/// same shape as `GET /v1/chats/{id}` (flattened `ChatDto` plus `members`), so
+/// the client can render it immediately without a follow-up fetch.
+pub fn chat_created(chat: &ChatDetailDto) -> Value {
+    json!({"type": "chat.created", "chat": chat})
 }
 
 pub fn chat_updated(

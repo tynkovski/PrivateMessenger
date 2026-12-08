@@ -957,7 +957,7 @@ Server frames:
 | `message.pinned` | `chat_id`, `message_id`, `pinned` |
 | `message.receipt` | `chat_id`, `message_id`, `status` (`sent`/`delivered`/`read`) |
 | `reaction.updated` | `chat_id`, `message_id`, `reactions` |
-| `chat.new` | `chat` |
+| `chat.created` | `chat` (same as `GET /v1/chats/{id}`, including `members` and the viewer's `role`) |
 | `chat.updated` | `chat_id`, `title`, `avatar_id` |
 | `chat.deleted` | `chat_id` |
 | `chat.member_added` | `chat_id`, `member` |
@@ -970,6 +970,13 @@ Server frames:
 | `subscribed` | `chat_ids` |
 | `pong` | `t` |
 | `error` | `code`, `message` |
+
+`chat.created` is sent once, right after `POST /v1/chats`, to every member
+except the creator. It is delivered only to online connections (events are not
+buffered; offline members pick the chat up from `GET /v1/chats` when they
+reconnect). The payload is the full `ChatDetailDto`, so `members`, `role`,
+`member_count`, `owner_id`, `created_at` and `updated_at` are already present
+and the client can render the chat without a follow-up fetch.
 
 On graceful shutdown the server closes connections with code `1001`.
 

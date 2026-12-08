@@ -19,7 +19,7 @@ use messenger_domain::{
     validate_chat_title,
 };
 use messenger_store::{ChatRow, MemberOnlyRow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub fn routes() -> Router<AppState> {
@@ -254,27 +254,47 @@ pub async fn create(
         )
         .await?;
     let chat = load_chat(&state, chat_id).await?;
-    let response = detail_for(
-        &state,
+    let member_rows = state.store.members(chat_id).await?;
+    let member_count = member_rows.len() as i64;
+    let online: HashSet<i64> = member_rows
+        .iter()
+        .filter(|member| state.hub.is_online(member.user_id))
+        .map(|member| member.user_id)
+        .collect();
+    let members_for = |viewer: i64| -> Vec<MemberDto> {
+        member_rows
+            .iter()
+            .map(|member| member_dto(member, viewer, online.contains(&member.user_id)))
+            .collect()
+    };
+    let response = chat_detail_dto(
         &chat,
-        auth.user.id,
         ChatRole::Owner,
+        member_count,
         None,
-        auth.device_pk,
-    )
-    .await?;
-    broadcast_chat(
-        &state,
-        chat_id,
-        events::chat_created(
-            chat.id,
-            &chat.kind,
-            &chat.title,
-            chat.owner_id,
-            chat.username.as_deref(),
-        ),
-    )
-    .await?;
+        members_for(auth.user.id),
+    );
+
+    // Notify every other member (online only) that the chat exists, using the
+    // same shape as GET /v1/chats/{id}. The creator already has the response
+    // above, so it is skipped. Offline members pick the chat up from
+    // GET /v1/chats when they reconnect; events are not buffered.
+    for member in member_rows
+        .iter()
+        .filter(|member| member.user_id != auth.user.id)
+    {
+        if !online.contains(&member.user_id) {
+            continue;
+        }
+        let detail = chat_detail_dto(
+            &chat,
+            member.role(),
+            member_count,
+            None,
+            members_for(member.user_id),
+        );
+        events::broadcast_user(&state, member.user_id, events::chat_created(&detail));
+    }
     Ok((StatusCode::CREATED, Json(response)))
 }
 
