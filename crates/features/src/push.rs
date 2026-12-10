@@ -554,7 +554,7 @@ pub struct NewMessagePush {
     pub sender_id: i64,
     pub created_at: i64,
     pub comment_on: Option<i64>,
-    pub reply_to: Option<i64>,
+    pub reply_to: Vec<i64>,
     /// `(recipient_user_id, device_pk)` pairs that just received an envelope.
     pub devices: Vec<(i64, i64)>,
     /// For comments, only notify these users (post author / reply author).
@@ -715,8 +715,17 @@ impl PushService {
         if let Some(post_id) = notice.comment_on {
             data["comment_on"] = Value::String(post_id.to_string());
         }
-        if let Some(reply_to) = notice.reply_to {
-            data["reply_to"] = Value::String(reply_to.to_string());
+        if let Some(first_reply) = notice.reply_to.first() {
+            data["reply_to"] = Value::String(first_reply.to_string());
+        }
+        if !notice.reply_to.is_empty() {
+            data["reply_to_ids"] = Value::Array(
+                notice
+                    .reply_to
+                    .iter()
+                    .map(|id| Value::String(id.to_string()))
+                    .collect(),
+            );
         }
         let notification = self.fallback_notification(notice.comment_on.is_some());
         self.deliver(state, targets, &wanted, data, notification)

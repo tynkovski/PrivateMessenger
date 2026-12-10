@@ -49,6 +49,7 @@ pub fn message_dto(
     ciphertext: &str,
     attachments: Vec<FileDto>,
     reactions: Vec<ReactionDto>,
+    reply_to_ids: Vec<i64>,
     comment_count: i64,
     status: Option<MessageStatus>,
 ) -> MessageDto {
@@ -66,7 +67,8 @@ pub fn message_dto(
         },
         content_type: message.content_type.clone(),
         sender_key_id: message.sender_key_id.clone(),
-        reply_to: message.reply_to,
+        reply_to: reply_to_ids.first().copied(),
+        reply_to_ids,
         status,
         comment_on: message.comment_on,
         comment_count: if message.is_comment() {

@@ -1,6 +1,8 @@
 //! Messages, attachments, reactions, acks and the pending queue.
 
-use crate::models::{MessageAttachmentRow, MessageRow, ReactionRow, ReceiptCounts};
+use crate::models::{
+    MessageAttachmentRow, MessageReplyRow, MessageRow, ReactionRow, ReceiptCounts,
+};
 use crate::{Store, StoreError, placeholders};
 use std::collections::HashMap;
 
@@ -32,7 +34,10 @@ pub struct NewMessageRecord {
     pub client_id: Option<String>,
     pub content_type: String,
     pub sender_key_id: Option<String>,
-    pub reply_to: Option<i64>,
+    /// Messages this message replies to, in reply order. Stored in
+    /// `message_replies`; the legacy `messages.reply_to` column keeps the first
+    /// target for older readers.
+    pub reply_to_ids: Vec<i64>,
     /// `Some(post_id)` for a comment on a channel post, `None` for a top-level
     /// message/post.
     pub comment_on: Option<i64>,
@@ -69,6 +74,10 @@ impl Store {
             "INSERT INTO message_attachments (message_id, file_id, position) VALUES (?, ?, ?) \
              ON CONFLICT(message_id, file_id) DO NOTHING",
         );
+        let reply_sql = self.sql(
+            "INSERT INTO message_replies (message_id, reply_to_message_id, position) \
+             VALUES (?, ?, ?) ON CONFLICT(message_id, reply_to_message_id) DO NOTHING",
+        );
         // Only newly-added devices are reported back, so chunked retries do not
         // re-broadcast to devices that already have the envelope.
         let env_insert_sql = self.sql(
@@ -91,7 +100,7 @@ impl Store {
                 .bind(message.client_id.clone())
                 .bind(message.content_type.clone())
                 .bind(message.sender_key_id.clone())
-                .bind(message.reply_to)
+                .bind(message.reply_to_ids.first().copied())
                 .bind(message.comment_on)
                 .bind(created_at)
                 .fetch_optional(&mut *tx)
@@ -137,6 +146,16 @@ impl Store {
                 sqlx::query(&attach_sql)
                     .bind(message_id)
                     .bind(*file_id)
+                    .bind(position as i64)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // Reply targets are inserted for both new and existing messages, so a
+            // chunked retry is idempotent just like envelope delivery.
+            for (position, reply_id) in message.reply_to_ids.iter().enumerate() {
+                sqlx::query(&reply_sql)
+                    .bind(message_id)
+                    .bind(*reply_id)
                     .bind(position as i64)
                     .execute(&mut *tx)
                     .await?;
@@ -295,6 +314,27 @@ impl Store {
         );
         let sql = self.sql(&query);
         let mut query = sqlx::query_as::<sqlx::Any, MessageAttachmentRow>(&sql);
+        for id in message_ids {
+            query = query.bind(*id);
+        }
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    /// Reply targets for a batch of messages, ordered by their position.
+    pub async fn replies_for_messages(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<Vec<MessageReplyRow>, StoreError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = placeholders(message_ids.len());
+        let query = format!(
+            "SELECT message_id, reply_to_message_id, position FROM message_replies \
+             WHERE message_id IN ({list}) ORDER BY message_id, position"
+        );
+        let sql = self.sql(&query);
+        let mut query = sqlx::query_as::<sqlx::Any, MessageReplyRow>(&sql);
         for id in message_ids {
             query = query.bind(*id);
         }

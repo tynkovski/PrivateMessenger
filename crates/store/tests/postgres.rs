@@ -37,7 +37,7 @@ async fn postgres_round_trip() {
         client_id: Some("pg-client-id".to_string()),
         content_type: "text".to_string(),
         sender_key_id: None,
-        reply_to: None,
+        reply_to_ids: vec![],
         comment_on: None,
         attachment_ids: vec![],
         envelopes: vec![MessageEnvelopeRecord {

@@ -353,7 +353,6 @@ pub struct MessageRow {
     pub client_id: Option<String>,
     pub content_type: String,
     pub sender_key_id: Option<String>,
-    pub reply_to: Option<i64>,
     /// `Some(post_id)` when this message is a comment on a channel post;
     /// `None` for top-level messages/posts.
     pub comment_on: Option<i64>,
@@ -415,6 +414,13 @@ pub struct MessageAttachmentRow {
     pub size: i64,
     pub chat_id: Option<i64>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MessageReplyRow {
+    pub message_id: i64,
+    pub reply_to_message_id: i64,
+    pub position: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

@@ -17,8 +17,8 @@ use messenger_api::{
 };
 use messenger_domain::{
     DEFAULT_PAGE_SIZE, MAX_DEVICE_ID_LEN, MAX_MESSAGE_ENVELOPES, MAX_PAGE_SIZE,
-    MAX_PINNED_MESSAGES, clamp_limit, now_ms, validate_client_id, validate_content_type,
-    validate_sender_key_id,
+    MAX_PINNED_MESSAGES, MAX_REPLY_TARGETS, clamp_limit, now_ms, validate_client_id,
+    validate_content_type, validate_sender_key_id,
 };
 use messenger_store::{
     ChatRow, MemberOnlyRow, MessageEnvelopeRecord, MessageRow, NewMessageRecord,
@@ -122,6 +122,11 @@ fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
             state.settings.max_attachments
         )));
     }
+    if message.reply_targets().len() > MAX_REPLY_TARGETS {
+        return Err(AppError::BadRequest(format!(
+            "at most {MAX_REPLY_TARGETS} reply targets per message"
+        )));
+    }
     Ok(())
 }
 
@@ -212,14 +217,14 @@ async fn require_channel_post(
     Ok(post)
 }
 
-/// Validates a comment on `post_id`, including an optional reply to another
-/// comment in the same thread (or the post itself).
+/// Validates a comment on `post_id`, including optional replies to other
+/// comments in the same thread (or the post itself).
 async fn validate_comment_target(
     state: &AppState,
     chat: &ChatRow,
     member: &MemberOnlyRow,
     post_id: i64,
-    reply_to: Option<i64>,
+    reply_to_ids: &[i64],
 ) -> Result<()> {
     if !chat.kind().is_channel() {
         return Err(AppError::BadRequest(
@@ -232,9 +237,10 @@ async fn validate_comment_target(
         ));
     }
     require_channel_post(state, chat, member, post_id).await?;
-    if let Some(reply_id) = reply_to
-        && reply_id != post_id
-    {
+    for &reply_id in reply_to_ids {
+        if reply_id == post_id {
+            continue;
+        }
         state
             .store
             .message_by_id(reply_id)
@@ -257,45 +263,43 @@ async fn validate_post_reply(
     state: &AppState,
     chat: &ChatRow,
     member: &MemberOnlyRow,
-    reply_to: Option<i64>,
+    reply_to_ids: &[i64],
 ) -> Result<()> {
-    let Some(reply_id) = reply_to else {
-        return Ok(());
-    };
-    state
-        .store
-        .message_by_id(reply_id)
-        .await?
-        .filter(|message| {
-            message.chat_id == chat.id
-                && !message.is_deleted()
-                && message.comment_on.is_none()
-                && message.created_at >= member.joined_at
-        })
-        .ok_or_else(|| {
-            AppError::BadRequest("reply target is not a post in this channel".to_string())
-        })?;
+    for &reply_id in reply_to_ids {
+        state
+            .store
+            .message_by_id(reply_id)
+            .await?
+            .filter(|message| {
+                message.chat_id == chat.id
+                    && !message.is_deleted()
+                    && message.comment_on.is_none()
+                    && message.created_at >= member.joined_at
+            })
+            .ok_or_else(|| {
+                AppError::BadRequest("reply target is not a post in this channel".to_string())
+            })?;
+    }
     Ok(())
 }
 
-/// Validates a reply in a direct or group chat (any visible message).
+/// Validates replies in a direct or group chat (any visible message).
 async fn validate_reply(
     state: &AppState,
     chat_id: i64,
     user_id: i64,
-    reply_to: Option<i64>,
+    reply_to_ids: &[i64],
 ) -> Result<()> {
-    let Some(reply_id) = reply_to else {
-        return Ok(());
-    };
-    require_visible_message(state, chat_id, reply_id, user_id)
-        .await
-        .map_err(|error| match error {
-            AppError::NotFound(_) => {
-                AppError::BadRequest("reply target is not in this chat".to_string())
-            }
-            other => other,
-        })?;
+    for &reply_id in reply_to_ids {
+        require_visible_message(state, chat_id, reply_id, user_id)
+            .await
+            .map_err(|error| match error {
+                AppError::NotFound(_) => {
+                    AppError::BadRequest("reply target is not in this chat".to_string())
+                }
+                other => other,
+            })?;
+    }
     Ok(())
 }
 
@@ -340,12 +344,12 @@ async fn send_inner(
 
     for new_message in &request.messages {
         validate_new_message(state, new_message)?;
+        let reply_to_ids = new_message.reply_targets();
 
         let comment_on = forced_comment_on.or(new_message.comment_on);
         match comment_on {
             Some(post_id) => {
-                validate_comment_target(state, &chat, &member, post_id, new_message.reply_to)
-                    .await?;
+                validate_comment_target(state, &chat, &member, post_id, &reply_to_ids).await?;
             }
             None if chat.kind().is_channel() => {
                 if !member.role().can_post_in_channel() {
@@ -353,10 +357,10 @@ async fn send_inner(
                         "only the owner or an admin can post in this channel".to_string(),
                     ));
                 }
-                validate_post_reply(state, &chat, &member, new_message.reply_to).await?;
+                validate_post_reply(state, &chat, &member, &reply_to_ids).await?;
             }
             None => {
-                validate_reply(state, chat_id, auth.user.id, new_message.reply_to).await?;
+                validate_reply(state, chat_id, auth.user.id, &reply_to_ids).await?;
             }
         }
 
@@ -390,7 +394,7 @@ async fn send_inner(
             client_id: new_message.client_id.clone(),
             content_type,
             sender_key_id: new_message.sender_key_id.clone(),
-            reply_to: new_message.reply_to,
+            reply_to_ids,
             comment_on,
             attachment_ids: new_message.attachment_ids.clone(),
             envelopes,
@@ -467,10 +471,10 @@ async fn send_inner(
             if let Some(post) = state.store.message_by_id(post_id).await? {
                 users.push(post.sender_id);
             }
-            if let Some(reply_id) = prepared_message.reply_to
-                && let Some(reply) = state.store.message_by_id(reply_id).await?
-            {
-                users.push(reply.sender_id);
+            for reply_id in &prepared_message.reply_to_ids {
+                if let Some(reply) = state.store.message_by_id(*reply_id).await? {
+                    users.push(reply.sender_id);
+                }
             }
             users.sort_unstable();
             users.dedup();
@@ -486,7 +490,7 @@ async fn send_inner(
                 sender_id: auth.user.id,
                 created_at: base.created_at,
                 comment_on: prepared_message.comment_on,
-                reply_to: prepared_message.reply_to,
+                reply_to: prepared_message.reply_to_ids.clone(),
                 devices: pushed_devices,
                 only_user_ids,
             },

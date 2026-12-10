@@ -12,8 +12,15 @@ pub struct NewMessage {
     pub content_type: Option<String>,
     #[serde(default)]
     pub sender_key_id: Option<String>,
+    /// Legacy single reply target. New clients should use [`Self::reply_to_ids`],
+    /// which supports replying to several messages at once. Both fields are
+    /// merged (duplicates removed) when present.
     #[serde(default)]
     pub reply_to: Option<i64>,
+    /// Messages this message replies to. May reference several messages in the
+    /// same chat (or, for comments, several comments in the same thread).
+    #[serde(default)]
+    pub reply_to_ids: Vec<i64>,
     /// When set, this message is a comment on the given channel post. Comments
     /// are only accepted in channel chats that have comments enabled.
     #[serde(default)]
@@ -25,6 +32,23 @@ pub struct NewMessage {
     /// ciphertext.
     #[serde(default)]
     pub envelopes: Vec<MessageEnvelopeInput>,
+}
+
+impl NewMessage {
+    /// Distinct reply targets in order: the legacy single `reply_to` first,
+    /// followed by `reply_to_ids` with duplicates removed.
+    pub fn reply_targets(&self) -> Vec<i64> {
+        let mut targets = Vec::with_capacity(self.reply_to_ids.len() + 1);
+        if let Some(id) = self.reply_to {
+            targets.push(id);
+        }
+        for &id in &self.reply_to_ids {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
+        targets
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +123,11 @@ pub struct MessageDto {
     pub ciphertext: String,
     pub content_type: String,
     pub sender_key_id: Option<String>,
+    /// First reply target, kept for clients that predate multi-reply support.
+    /// Equal to `reply_to_ids.first()`.
     pub reply_to: Option<i64>,
+    /// Every message this message replies to, in reply order.
+    pub reply_to_ids: Vec<i64>,
     /// Aggregate receipt state for a message the viewer sent. `null` for
     /// messages sent by someone else (and for deleted messages).
     pub status: Option<MessageStatus>,

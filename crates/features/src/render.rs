@@ -46,6 +46,7 @@ pub async fn render_messages(
 
     let attachments = state.store.attachments_for_messages(&ids).await?;
     let reactions = state.store.reactions_for_messages(&ids).await?;
+    let replies = state.store.replies_for_messages(&ids).await?;
     let comment_counts = state.store.comment_counts_for_posts(&ids).await?;
     let status_ids: Vec<i64> = rows
         .iter()
@@ -78,6 +79,14 @@ pub async fn render_messages(
             .push(reaction);
     }
 
+    let mut replies_by_message: HashMap<i64, Vec<i64>> = HashMap::new();
+    for reply in replies {
+        replies_by_message
+            .entry(reply.message_id)
+            .or_default()
+            .push(reply.reply_to_message_id);
+    }
+
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -95,6 +104,7 @@ pub async fn render_messages(
             let attachments = files_by_message.remove(&row.id).unwrap_or_default();
             let reactions =
                 grouped_reactions(&reactions_by_message.remove(&row.id).unwrap_or_default());
+            let reply_to_ids = replies_by_message.remove(&row.id).unwrap_or_default();
             let comment_count = comment_counts.get(&row.id).copied().unwrap_or(0);
             let status = if row.sender_id == viewer_user_id && !row.is_deleted() {
                 Some(status_from_counts(receipt_counts.get(&row.id)))
@@ -107,6 +117,7 @@ pub async fn render_messages(
                 ciphertext,
                 attachments,
                 reactions,
+                reply_to_ids,
                 comment_count,
                 status,
             )

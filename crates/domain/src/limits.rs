@@ -26,6 +26,9 @@ pub const MAX_SEALED_ENVELOPES_PER_SEND: usize = 64;
 /// appends the remaining device envelopes to the same logical message.
 pub const MAX_MESSAGE_ENVELOPES: usize = 1000;
 
+/// Distinct messages a single message may reply to at once.
+pub const MAX_REPLY_TARGETS: usize = 10;
+
 /// Unidentified access keys are exactly 32 bytes (derived from a profile key).
 pub const ACCESS_KEY_LEN: usize = 32;
 

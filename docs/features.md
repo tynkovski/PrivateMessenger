@@ -15,9 +15,10 @@ and E2EE envelope model as groups:
   `GET /v1/channels/{username}` and joinable with
   `POST /v1/channels/{username}/join`. Private channels omit the username and
   are joined by an admin adding subscribers.
-- **Posts** are top-level messages; a post may reply to another post
-  (`reply_to`). **Comments** are messages with `comment_on = <post_id>` and may
-  reply to other comments in the same thread. Reactions work on both.
+- **Posts** are top-level messages; a post may reply to several other posts
+  (`reply_to_ids`). **Comments** are messages with `comment_on = <post_id>` and
+  may reply to several other comments in the same thread. Reactions work on
+  both.
 - The post feed (`GET /v1/chats/{id}/messages`) excludes comments and reports
   `comment_count`; comments are served by
   `/v1/chats/{id}/messages/{post_id}/comments`.

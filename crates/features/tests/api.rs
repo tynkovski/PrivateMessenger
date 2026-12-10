@@ -1248,7 +1248,7 @@ async fn bulk_insert_rolls_back_on_failure() {
             client_id: Some("a".to_string()),
             content_type: "text".to_string(),
             sender_key_id: None,
-            reply_to: None,
+            reply_to_ids: vec![],
             comment_on: None,
             attachment_ids: vec![],
             envelopes: vec![],
@@ -1258,7 +1258,7 @@ async fn bulk_insert_rolls_back_on_failure() {
             client_id: Some("b".to_string()),
             content_type: "text".to_string(),
             sender_key_id: None,
-            reply_to: None,
+            reply_to_ids: vec![],
             comment_on: None,
             // A missing file makes the bind step fail mid-batch.
             attachment_ids: vec![999_999],
@@ -1580,20 +1580,24 @@ async fn channel_posts_comments_reactions_and_roles() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Reply to the comment (same thread).
+    // Reply to the comment and the post at once (multi-reply, same thread).
     let (status, body) = call(
         &router,
         json_request(
             "POST",
             &format!("/v1/chats/{chat_id}/messages/{post_id}/comments"),
             Some(&alice),
-            json!({"client_id": "c2", "reply_to": comment_id, "envelopes": envelopes(&targets, "cmVwbHk=")}),
+            json!({"client_id": "c2", "reply_to_ids": [comment_id, post_id], "envelopes": envelopes(&targets, "cmVwbHk=")}),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "comment reply: {body}");
     assert_eq!(body["messages"][0]["comment_on"], post_id);
     assert_eq!(body["messages"][0]["reply_to"], comment_id);
+    assert_eq!(
+        body["messages"][0]["reply_to_ids"],
+        json!([comment_id, post_id])
+    );
 
     // Reactions work on comments too.
     let (status, body) = call(

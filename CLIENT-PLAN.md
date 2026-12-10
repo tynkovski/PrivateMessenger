@@ -637,7 +637,7 @@ cargo run -p cli -- --profile alice chat <chat_id>
   "id": 42, "chat_id": 7, "sender_id": 1, "sender_device_id": null,
   "client_id": "<uuid>",
   "ciphertext": "<base64>", "content_type": "text", "sender_key_id": null,
-  "reply_to": null, "status": null, "comment_on": null, "comment_count": 0,
+  "reply_to": null, "reply_to_ids": [], "status": null, "comment_on": null, "comment_count": 0,
   "attachments": [], "reactions": [],
   "created_at": 1730000000000, "edited_at": null, "deleted_at": null,
   "pinned_at": null, "pinned_by": null
