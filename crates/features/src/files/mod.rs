@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/users/me/avatars",
             get(avatars::list_avatars).post(avatars::upload_avatar),
         )
+        .route("/v1/users/{id}/avatars", get(avatars::list_user_avatars))
         .route("/v1/users/me/avatars/{id}", delete(avatars::delete_avatar))
         .route("/v1/users/me/avatar", put(avatars::set_avatar))
         .route("/v1/users/{id}/avatar", get(avatars::serve_avatar))
@@ -38,6 +39,13 @@ async fn can_access(state: &AppState, auth: &Auth, file: &FileRow) -> Result<boo
     }
     match file.kind.as_str() {
         "avatar" => {
+            if state
+                .store
+                .is_blocked_either(auth.user.id, file.owner_id)
+                .await?
+            {
+                return Ok(false);
+            }
             let owner = state.store.user_by_id(file.owner_id).await?;
             Ok(owner
                 .map(|user| !user.is_deleted() && user.privacy().avatar)

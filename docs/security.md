@@ -36,7 +36,8 @@ This is a backend MVP, not an audited product.
   user keeps their login reserved.
 - New group members see only messages created after they joined; reactions,
   pins, replies, ack, edit and delete on older messages return `404`.
-- Blocking prevents both direct chats and adding a user to a group.
+- Blocking prevents both direct chats and adding a user to a group, and hides
+  avatars and avatar galleries in both directions.
 - WebSocket connections are bounded (per user and globally), use a bounded
   send queue (slow clients are disconnected), and enforce an idle timeout and
   an inbound frame rate limit.

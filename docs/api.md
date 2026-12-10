@@ -237,11 +237,16 @@ user still owns any group (transfer ownership first).
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/v1/users/me/avatars` | gallery, newest first |
+| GET | `/v1/users/me/avatars` | your gallery, newest first |
+| GET | `/v1/users/{id}/avatars` | another user's gallery (privacy- and block-gated) |
 | POST | `/v1/users/me/avatars` | multipart `file`; PNG/JPEG → 512×512 JPEG; ≤ 5 MiB; max 20 |
 | PUT | `/v1/users/me/avatar` | `{"file_id": 12}` or `{"file_id": null}` to clear |
 | DELETE | `/v1/users/me/avatars/{id}` | removes an avatar from the gallery |
-| GET | `/v1/users/{id}/avatar` | current avatar bytes (privacy-gated) |
+| GET | `/v1/users/{id}/avatar` | current avatar bytes (privacy- and block-gated) |
+
+Avatar galleries, the current avatar and avatar files are hidden from users
+who blocked you or whom you blocked (both directions), even if `privacy.avatar`
+is on.
 
 ## Chats
 
@@ -713,7 +718,8 @@ Response `200`: `{"id":9,"kind":"attachment","content_type":"...","size":123,"or
 ### GET /v1/files/{id}
 
 Owner, or a member of the file's chat. Avatars are visible according to the
-owner's `privacy.avatar`. Otherwise `404`.
+owner's `privacy.avatar` and are hidden when either side has blocked the other.
+Otherwise `404`.
 
 ## E2EE
 

@@ -24,8 +24,11 @@ pub(super) async fn serve_avatar(
         .await?
         .filter(|user| !user.is_deleted())
         .ok_or_else(|| AppError::NotFound("avatar not found".to_string()))?;
-    if user.id != auth.user.id && !user.privacy().avatar {
-        return Err(AppError::NotFound("avatar not found".to_string()));
+    if user.id != auth.user.id {
+        let blocked = state.store.is_blocked_either(auth.user.id, user.id).await?;
+        if blocked || !user.privacy().avatar {
+            return Err(AppError::NotFound("avatar not found".to_string()));
+        }
     }
     let file_id = user
         .avatar_id
@@ -155,7 +158,36 @@ pub(super) async fn list_avatars(
     State(state): State<AppState>,
     auth: Auth,
 ) -> Result<Json<Vec<FileDto>>> {
-    let files = state.store.list_avatars(auth.user.id).await?;
+    list_gallery(&state, &auth, auth.user.id).await
+}
+
+/// Lists another user's avatar gallery. Access follows the target's
+/// `privacy.avatar` flag; a missing, deleted or hidden gallery is reported as
+/// not found so the response does not reveal whether the user exists.
+pub(super) async fn list_user_avatars(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(user_id): Path<i64>,
+) -> Result<Json<Vec<FileDto>>> {
+    list_gallery(&state, &auth, user_id).await
+}
+
+async fn list_gallery(state: &AppState, auth: &Auth, user_id: i64) -> Result<Json<Vec<FileDto>>> {
+    if user_id != auth.user.id {
+        if state.store.is_blocked_either(auth.user.id, user_id).await? {
+            return Err(AppError::NotFound("avatars not found".to_string()));
+        }
+        let user = state
+            .store
+            .user_by_id(user_id)
+            .await?
+            .filter(|user| !user.is_deleted())
+            .ok_or_else(|| AppError::NotFound("avatars not found".to_string()))?;
+        if !user.privacy().avatar {
+            return Err(AppError::NotFound("avatars not found".to_string()));
+        }
+    }
+    let files = state.store.list_avatars(user_id).await?;
     Ok(Json(files.iter().map(file_dto).collect()))
 }
 

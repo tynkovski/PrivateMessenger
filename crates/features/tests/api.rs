@@ -1063,6 +1063,159 @@ async fn upload_succeeds_for_member() {
 }
 
 #[tokio::test]
+async fn avatar_gallery_of_another_user_respects_privacy() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (router, state, _dir) = test_app_with(settings).await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let file_id = state
+        .store
+        .insert_file(
+            bob_id,
+            "avatar",
+            "bob.jpg",
+            "avatar.jpg",
+            "image/jpeg",
+            3,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Another user can list bob's gallery while `privacy.avatar` is on.
+    let (status, body) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let ids: Vec<i64> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![file_id]);
+
+    // A hidden gallery is indistinguishable from a missing one.
+    state
+        .store
+        .update_privacy(bob_id, Some(false), None, None, None, None, None)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        bearer("GET", "/v1/users/999999/avatars".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The owner still sees their own gallery, even when it is private.
+    let (status, body) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn blocked_users_cannot_fetch_avatar_photos() {
+    let settings = Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    };
+    let (router, state, _dir) = test_app_with(settings).await;
+    let (alice, alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+
+    let file_id = state
+        .store
+        .insert_file(
+            bob_id,
+            "avatar",
+            "bob.jpg",
+            "avatar.jpg",
+            "image/jpeg",
+            3,
+            None,
+        )
+        .await
+        .unwrap();
+    state.store.set_avatar(bob_id, Some(file_id)).await.unwrap();
+    std::fs::write(state.settings.upload_dir.join("bob.jpg"), b"abc").unwrap();
+
+    // Before blocking, alice can see bob's gallery, current avatar and file.
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatar"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/files/{file_id}"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // bob blocks alice.
+    let (status, _) = call(
+        &router,
+        bearer("POST", format!("/v1/users/{alice_id}/block"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Every avatar photo path is hidden from the blocked user.
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatar"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/files/{file_id}"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The blocker still sees their own photos.
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{bob_id}/avatars"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&router, bearer("GET", format!("/v1/files/{file_id}"), &bob)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn bulk_insert_rolls_back_on_failure() {
     let settings = Settings {
         secret_key: "test-secret".to_string(),
