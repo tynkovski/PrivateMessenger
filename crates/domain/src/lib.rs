@@ -197,6 +197,13 @@ impl ChatRole {
         !matches!(self, ChatRole::Member)
     }
 
+    /// Whether this role may see the full member list. Channel subscribers only
+    /// see the member count; moderators and above see the roster. Every role
+    /// sees the members of direct chats and groups.
+    pub fn can_view_members(self, kind: ChatKind) -> bool {
+        !kind.is_channel() || self.is_privileged()
+    }
+
     /// Only owners and admins may create top-level posts in a channel.
     pub fn can_post_in_channel(self) -> bool {
         matches!(self, ChatRole::Owner | ChatRole::Admin)

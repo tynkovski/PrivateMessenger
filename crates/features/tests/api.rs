@@ -1744,6 +1744,140 @@ async fn public_channel_join_and_settings() {
 }
 
 #[tokio::test]
+async fn channel_member_list_is_visible_only_to_moderators() {
+    let (router, _dir) = test_app().await;
+    let (alice, _alice_id) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let (carol, carol_id) = register(&router, "carol").await;
+
+    // Alice (owner) creates a channel with Bob subscribed from the start.
+    let (status, channel) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "channel", "title": "News", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create channel: {channel}");
+    let chat_id = channel["id"].as_i64().unwrap();
+    assert_eq!(
+        channel["members"].as_array().unwrap().len(),
+        2,
+        "the owner sees the roster"
+    );
+
+    // A subscriber cannot list the members...
+    let (status, body) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "subscriber members: {body}");
+
+    // ...and the chat detail carries the count but not the roster.
+    let (status, detail) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "subscriber detail: {detail}");
+    assert_eq!(detail["member_count"], 2);
+    assert!(
+        detail["members"].as_array().unwrap().is_empty(),
+        "subscriber detail must not include members: {detail}"
+    );
+
+    // The owner sees the full roster.
+    let (status, members) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&alice),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(members.as_array().unwrap().len(), 2);
+
+    // A moderator sees it as well.
+    let (status, _) = call(
+        &router,
+        json_request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&alice),
+            json!({"user_id": carol_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &router,
+        json_request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/members/{carol_id}/role"),
+            Some(&alice),
+            json!({"role": "moderator"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, members) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/members"),
+            Some(&carol),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(members.as_array().unwrap().len(), 3);
+
+    // Groups are unaffected: ordinary members still see each other.
+    let (status, group) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "group", "title": "Team", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create group: {group}");
+    let group_id = group["id"].as_i64().unwrap();
+    let (status, members) = call(
+        &router,
+        json_request(
+            "GET",
+            &format!("/v1/chats/{group_id}/members"),
+            Some(&bob),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(members.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn comments_are_channel_only() {
     let (router, _dir) = test_app().await;
     let (alice, alice_id) = register(&router, "alice").await;

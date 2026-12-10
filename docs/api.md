@@ -310,7 +310,9 @@ Cursor pagination on `(updated_at, id)` descending. Returns `ChatDto[]` with
 
 ### GET /v1/chats/{id}
 
-`ChatDetailDto` for members. Non-members get `404`.
+`ChatDetailDto` for members. Non-members get `404`. In a channel the `members`
+array is populated only for moderators and above; subscribers get `member_count`
+with an empty `members` array.
 
 ### PATCH /v1/chats/{id}
 
@@ -339,7 +341,7 @@ the chat for everyone and emits `chat.deleted`.
 
 | Method | Path | Body | Description |
 |---|---|---|---|
-| GET | `/v1/chats/{id}/members` | | `MemberDto[]` |
+| GET | `/v1/chats/{id}/members` | | `MemberDto[]`; channels: moderators and above only (`403` for subscribers) |
 | POST | `/v1/chats/{id}/members` | `{"user_id":3}` | add to a group |
 | DELETE | `/v1/chats/{id}/members/{user_id}` | | remove from a group |
 | PUT | `/v1/chats/{id}/members/{user_id}/role` | `{"role":"moderator"}` | owner only; `owner` is rejected (use transfer) |

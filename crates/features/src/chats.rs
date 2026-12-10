@@ -19,6 +19,7 @@ use messenger_domain::{
     validate_chat_title,
 };
 use messenger_store::{ChatRow, MemberOnlyRow};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -117,6 +118,30 @@ pub(crate) fn resolve_mute_expiry(expires_at: Option<i64>) -> Result<Option<i64>
     }
 }
 
+/// Broadcasts an event that carries member data. Channel rosters are only
+/// visible to moderators and above, so a subscriber of a channel receives such
+/// an event only when it is about themselves. Other chat kinds notify everyone.
+async fn broadcast_member_event(
+    state: &AppState,
+    chat: &ChatRow,
+    about: i64,
+    frame: Value,
+) -> Result<()> {
+    if !chat.kind().is_channel() {
+        return broadcast_chat(state, chat.id, frame).await;
+    }
+    let recipients: Vec<i64> = state
+        .store
+        .members(chat.id)
+        .await?
+        .iter()
+        .filter(|member| member.user_id == about || member.role().is_privileged())
+        .map(|member| member.user_id)
+        .collect();
+    state.hub.broadcast(&recipients, &frame);
+    Ok(())
+}
+
 fn history_since(chat: &ChatRow, member: &MemberOnlyRow) -> Option<i64> {
     if chat.kind().limits_history_to_join() {
         Some(member.joined_at)
@@ -135,10 +160,14 @@ async fn detail_for(
 ) -> Result<ChatDetailDto> {
     let member_rows = state.store.members(chat.id).await?;
     let member_count = member_rows.len() as i64;
-    let members = member_rows
-        .iter()
-        .map(|member| member_dto(member, viewer, state.hub.is_online(member.user_id)))
-        .collect();
+    let members = if role.can_view_members(chat.kind()) {
+        member_rows
+            .iter()
+            .map(|member| member_dto(member, viewer, state.hub.is_online(member.user_id)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let last_message = render_last_message(state, chat.id, since, device_pk, viewer).await?;
     Ok(chat_detail_dto(
         chat,
@@ -286,13 +315,12 @@ pub async fn create(
         if !online.contains(&member.user_id) {
             continue;
         }
-        let detail = chat_detail_dto(
-            &chat,
-            member.role(),
-            member_count,
-            None,
-            members_for(member.user_id),
-        );
+        let members = if member.role().can_view_members(chat.kind()) {
+            members_for(member.user_id)
+        } else {
+            Vec::new()
+        };
+        let detail = chat_detail_dto(&chat, member.role(), member_count, None, members);
         events::broadcast_user(&state, member.user_id, events::chat_created(&detail));
     }
     Ok((StatusCode::CREATED, Json(response)))
@@ -470,7 +498,13 @@ pub async fn members(
     auth: Auth,
     Path(id): Path<i64>,
 ) -> Result<Json<Vec<MemberDto>>> {
-    require_member(&state, id, auth.user.id).await?;
+    let member = require_member(&state, id, auth.user.id).await?;
+    let chat = load_chat(&state, id).await?;
+    if !member.role().can_view_members(chat.kind()) {
+        return Err(AppError::Forbidden(
+            "only moderators and admins can view the member list of a channel".to_string(),
+        ));
+    }
     let rows = state.store.members(id).await?;
     let response = rows
         .iter()
@@ -531,10 +565,11 @@ pub async fn add_member(
         .into_iter()
         .find(|row| row.user_id == request.user_id)
     {
-        // A single frame is broadcast to everyone; a viewer id of 0 is never
-        // the member, so privacy-suppressed fields stay hidden.
+        // A viewer id of 0 is never the member, so privacy-suppressed fields
+        // stay hidden.
         let added = member_dto(&added, 0, state.hub.is_online(added.user_id));
-        broadcast_chat(&state, id, events::chat_member_added(id, &added)).await?;
+        let frame = events::chat_member_added(id, &added);
+        broadcast_member_event(&state, &chat, request.user_id, frame).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -811,7 +846,8 @@ pub async fn join_channel(
             .find(|row| row.user_id == auth.user.id)
         {
             let added = member_dto(&added, 0, state.hub.is_online(added.user_id));
-            broadcast_chat(&state, chat.id, events::chat_member_added(chat.id, &added)).await?;
+            let frame = events::chat_member_added(chat.id, &added);
+            broadcast_member_event(&state, &chat, auth.user.id, frame).await?;
         }
     }
 
