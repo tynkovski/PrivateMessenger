@@ -66,6 +66,7 @@ pub async fn render_messages(
                 size: attachment.size,
                 original_name: attachment.original_name,
                 url: format!("/v1/files/{}", attachment.file_id),
+                created_at: attachment.created_at,
             });
     }
 

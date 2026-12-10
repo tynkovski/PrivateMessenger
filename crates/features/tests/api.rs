@@ -1100,6 +1100,10 @@ async fn avatar_gallery_of_another_user_respects_privacy() {
         .map(|item| item["id"].as_i64().unwrap())
         .collect();
     assert_eq!(ids, vec![file_id]);
+    assert!(
+        body[0]["created_at"].as_i64().unwrap() > 0,
+        "the gallery must report when the avatar was uploaded"
+    );
 
     // A hidden gallery is indistinguishable from a missing one.
     state

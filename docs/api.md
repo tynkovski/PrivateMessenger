@@ -713,7 +713,10 @@ per-user storage quota (`MAX_STORAGE_BYTES_PER_USER`). `original_name` (≤ 255
 chars) and `content_type` are sanitised. Run `messenger gc` to delete files that
 no longer have a referrer (orphaned attachments/avatars).
 
-Response `200`: `{"id":9,"kind":"attachment","content_type":"...","size":123,"original_name":"x.bin","url":"/v1/files/9"}`.
+Response `200`: `{"id":9,"kind":"attachment","content_type":"...","size":123,"original_name":"x.bin","url":"/v1/files/9","created_at":1730000000000}`.
+
+`created_at` is the upload time in Unix milliseconds (also returned by the avatar
+gallery endpoints, so clients can show when each avatar was posted).
 
 ### GET /v1/files/{id}
 

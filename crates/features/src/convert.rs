@@ -16,6 +16,7 @@ pub fn file_dto(file: &FileRow) -> FileDto {
         size: file.size,
         original_name: file.original_name.clone(),
         url: format!("/v1/files/{}", file.id),
+        created_at: file.created_at,
     }
 }
 
