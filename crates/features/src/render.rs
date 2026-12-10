@@ -104,7 +104,7 @@ pub async fn render_messages(
             let attachments = files_by_message.remove(&row.id).unwrap_or_default();
             let reactions =
                 grouped_reactions(&reactions_by_message.remove(&row.id).unwrap_or_default());
-            let reply_to_ids = replies_by_message.remove(&row.id).unwrap_or_default();
+            let reply_to = replies_by_message.remove(&row.id).unwrap_or_default();
             let comment_count = comment_counts.get(&row.id).copied().unwrap_or(0);
             let status = if row.sender_id == viewer_user_id && !row.is_deleted() {
                 Some(status_from_counts(receipt_counts.get(&row.id)))
@@ -117,7 +117,7 @@ pub async fn render_messages(
                 ciphertext,
                 attachments,
                 reactions,
-                reply_to_ids,
+                reply_to,
                 comment_count,
                 status,
             )

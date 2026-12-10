@@ -122,7 +122,7 @@ fn validate_new_message(state: &AppState, message: &NewMessage) -> Result<()> {
             state.settings.max_attachments
         )));
     }
-    if message.reply_targets().len() > MAX_REPLY_TARGETS {
+    if message.reply_to.len() > MAX_REPLY_TARGETS {
         return Err(AppError::BadRequest(format!(
             "at most {MAX_REPLY_TARGETS} reply targets per message"
         )));
@@ -224,7 +224,7 @@ async fn validate_comment_target(
     chat: &ChatRow,
     member: &MemberOnlyRow,
     post_id: i64,
-    reply_to_ids: &[i64],
+    reply_to: &[i64],
 ) -> Result<()> {
     if !chat.kind().is_channel() {
         return Err(AppError::BadRequest(
@@ -237,7 +237,7 @@ async fn validate_comment_target(
         ));
     }
     require_channel_post(state, chat, member, post_id).await?;
-    for &reply_id in reply_to_ids {
+    for &reply_id in reply_to {
         if reply_id == post_id {
             continue;
         }
@@ -263,9 +263,9 @@ async fn validate_post_reply(
     state: &AppState,
     chat: &ChatRow,
     member: &MemberOnlyRow,
-    reply_to_ids: &[i64],
+    reply_to: &[i64],
 ) -> Result<()> {
-    for &reply_id in reply_to_ids {
+    for &reply_id in reply_to {
         state
             .store
             .message_by_id(reply_id)
@@ -288,9 +288,9 @@ async fn validate_reply(
     state: &AppState,
     chat_id: i64,
     user_id: i64,
-    reply_to_ids: &[i64],
+    reply_to: &[i64],
 ) -> Result<()> {
-    for &reply_id in reply_to_ids {
+    for &reply_id in reply_to {
         require_visible_message(state, chat_id, reply_id, user_id)
             .await
             .map_err(|error| match error {
@@ -344,12 +344,12 @@ async fn send_inner(
 
     for new_message in &request.messages {
         validate_new_message(state, new_message)?;
-        let reply_to_ids = new_message.reply_targets();
+        let reply_to = new_message.reply_to.clone();
 
         let comment_on = forced_comment_on.or(new_message.comment_on);
         match comment_on {
             Some(post_id) => {
-                validate_comment_target(state, &chat, &member, post_id, &reply_to_ids).await?;
+                validate_comment_target(state, &chat, &member, post_id, &reply_to).await?;
             }
             None if chat.kind().is_channel() => {
                 if !member.role().can_post_in_channel() {
@@ -357,10 +357,10 @@ async fn send_inner(
                         "only the owner or an admin can post in this channel".to_string(),
                     ));
                 }
-                validate_post_reply(state, &chat, &member, &reply_to_ids).await?;
+                validate_post_reply(state, &chat, &member, &reply_to).await?;
             }
             None => {
-                validate_reply(state, chat_id, auth.user.id, &reply_to_ids).await?;
+                validate_reply(state, chat_id, auth.user.id, &reply_to).await?;
             }
         }
 
@@ -394,7 +394,7 @@ async fn send_inner(
             client_id: new_message.client_id.clone(),
             content_type,
             sender_key_id: new_message.sender_key_id.clone(),
-            reply_to_ids,
+            reply_to,
             comment_on,
             attachment_ids: new_message.attachment_ids.clone(),
             envelopes,
@@ -471,7 +471,7 @@ async fn send_inner(
             if let Some(post) = state.store.message_by_id(post_id).await? {
                 users.push(post.sender_id);
             }
-            for reply_id in &prepared_message.reply_to_ids {
+            for reply_id in &prepared_message.reply_to {
                 if let Some(reply) = state.store.message_by_id(*reply_id).await? {
                     users.push(reply.sender_id);
                 }
@@ -490,7 +490,7 @@ async fn send_inner(
                 sender_id: auth.user.id,
                 created_at: base.created_at,
                 comment_on: prepared_message.comment_on,
-                reply_to: prepared_message.reply_to_ids.clone(),
+                reply_to: prepared_message.reply_to.clone(),
                 devices: pushed_devices,
                 only_user_ids,
             },

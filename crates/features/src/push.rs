@@ -715,11 +715,8 @@ impl PushService {
         if let Some(post_id) = notice.comment_on {
             data["comment_on"] = Value::String(post_id.to_string());
         }
-        if let Some(first_reply) = notice.reply_to.first() {
-            data["reply_to"] = Value::String(first_reply.to_string());
-        }
         if !notice.reply_to.is_empty() {
-            data["reply_to_ids"] = Value::Array(
+            data["reply_to"] = Value::Array(
                 notice
                     .reply_to
                     .iter()

@@ -406,10 +406,10 @@ Private channels have no username; an admin adds subscribers with
 
 - A **post** is a top-level message in the channel (`comment_on` is `null`).
   Only owner/admin may create one. A post may reply to one or more other posts
-  via `reply_to_ids` (threaded posts).
+  via `reply_to` (a list of post ids, threaded posts).
 - A **comment** is a message with `comment_on = <post_id>`; any subscriber may
-  create one while `comments_enabled` is true. `reply_to_ids` may point at
-  several comments in the same thread (and/or the post itself).
+  create one while `comments_enabled` is true. `reply_to` may list several
+  comments in the same thread (and/or the post itself).
 - Reactions work on posts and comments alike.
 - `MessageDto.comment_count` on a post is the number of non-deleted comments;
   it is `0` for comments.
@@ -430,7 +430,7 @@ The comment `POST` body is a single message object:
 
 ```json
 {"client_id":"uuid-c1",
- "reply_to_ids":[],
+ "reply_to":[],
  "envelopes":[{"recipient_user_id":2,"device_id":"phone","ciphertext":"base64"}],
  "content_type":"text","attachment_ids":[]}
 ```
@@ -570,7 +570,7 @@ device pair) and sends `envelopes`:
      {"recipient_user_id":2,"device_id":"tablet","ciphertext":"base64"}
    ],
    "content_type":"text","sender_key_id":"group-key-1",
-   "reply_to_ids":[41,40],"attachment_ids":[9]}
+   "reply_to":[41,40],"attachment_ids":[9]}
 ]}
 ```
 
@@ -597,13 +597,11 @@ device pair) and sends `envelopes`:
   not broadcast twice. Repeating the POST with the same `client_id` **appends**
   envelopes to the same message, so a large group can be delivered in chunks
   (up to 1000 envelopes per request); only newly added devices are pushed.
-- `reply_to_ids` lists the live messages this message replies to (each must be
-  in the same chat and visible to you, i.e. not older than your group join
-  time). In a channel, a post may reply to posts; comments reply within their
-  thread. The legacy single-target `reply_to` field is still accepted and is
-  merged into `reply_to_ids` (duplicates removed). `MessageDto` always exposes
-  the full list in `reply_to_ids` and keeps `reply_to` as its first element for
-  older clients.
+- `reply_to` is a list of live messages this message replies to (at most
+  `MAX_REPLY_TARGETS`, currently 256); each must be in the same chat and visible
+  to you (not older than your group join time). In a channel, a post may reply
+  to posts; comments reply within their thread. `MessageDto.reply_to` returns
+  the full list in reply order.
 - In a channel, top-level messages require the owner/admin role; set
   `comment_on` to `<post_id>` to create a comment instead (any subscriber, when
   comments are enabled). `comment_on` is rejected on direct/group chats.
@@ -683,7 +681,7 @@ pending queue. Equivalent to `POST /v1/messages/receipts` with
 `{"delivered":[id]}`.
 
 Message-scoped actions (`edit`, `delete`, `pin`/`unpin`, `ack`, `receipts`,
-`reply_to_ids` and reactions) treat messages from before your group/channel join
+`reply_to` and reactions) treat messages from before your group/channel join
 time as missing (`404`), just like the message list does. In channels, only
 posts can be pinned; pin a comment returns `400`.
 

@@ -150,8 +150,7 @@ message» / «New comment» с заголовком `PrivateMessenger`, без i
 }
 ```
 
-Комментарий в канале (плюс `comment_on` и, если это ответ, `reply_to` — первый
-адресат — и полный список `reply_to_ids`):
+Комментарий в канале (плюс `comment_on` и, если это ответ, список `reply_to`):
 
 ```json
 {
@@ -160,8 +159,7 @@ message» / «New comment» с заголовком `PrivateMessenger`, без i
   "message_id": "1002",
   "sender_id": "7",
   "comment_on": "900",
-  "reply_to": "1000",
-  "reply_to_ids": ["1000", "900"],
+  "reply_to": ["1000", "900"],
   "created_at": "1730000000000"
 }
 ```

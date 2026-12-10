@@ -35,9 +35,9 @@ pub struct NewMessageRecord {
     pub content_type: String,
     pub sender_key_id: Option<String>,
     /// Messages this message replies to, in reply order. Stored in
-    /// `message_replies`; the legacy `messages.reply_to` column keeps the first
-    /// target for older readers.
-    pub reply_to_ids: Vec<i64>,
+    /// `message_replies`; the legacy `messages.reply_to` column is no longer
+    /// written.
+    pub reply_to: Vec<i64>,
     /// `Some(post_id)` for a comment on a channel post, `None` for a top-level
     /// message/post.
     pub comment_on: Option<i64>,
@@ -60,8 +60,8 @@ impl Store {
     ) -> Result<Vec<InsertOutcome>, StoreError> {
         let insert_sql = self.sql(
             "INSERT INTO messages (chat_id, sender_id, sender_device_pk, client_id, content_type, \
-             sender_key_id, reply_to, comment_on, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             sender_key_id, comment_on, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(chat_id, client_id) DO NOTHING RETURNING id",
         );
         let select_sql = self
@@ -100,7 +100,6 @@ impl Store {
                 .bind(message.client_id.clone())
                 .bind(message.content_type.clone())
                 .bind(message.sender_key_id.clone())
-                .bind(message.reply_to_ids.first().copied())
                 .bind(message.comment_on)
                 .bind(created_at)
                 .fetch_optional(&mut *tx)
@@ -152,7 +151,7 @@ impl Store {
             }
             // Reply targets are inserted for both new and existing messages, so a
             // chunked retry is idempotent just like envelope delivery.
-            for (position, reply_id) in message.reply_to_ids.iter().enumerate() {
+            for (position, reply_id) in message.reply_to.iter().enumerate() {
                 sqlx::query(&reply_sql)
                     .bind(message_id)
                     .bind(*reply_id)
