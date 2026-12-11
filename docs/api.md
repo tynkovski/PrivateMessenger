@@ -248,6 +248,15 @@ Avatar galleries, the current avatar and avatar files are hidden from users
 who blocked you or whom you blocked (both directions), even if `privacy.avatar`
 is on.
 
+Uploading a file to the gallery stores it **unassigned**: it becomes the
+current avatar only through an explicit `PUT /v1/users/me/avatar`. Group and
+channel photos are uploaded separately (`POST /v1/chats/{id}/avatar`) and never
+appear in a personal gallery.
+
+Gallery entries persist until removed through
+`DELETE /v1/users/me/avatars/{id}`; `messenger gc` only reclaims the gallery of a
+soft-deleted account, never the unselected photos of a live user.
+
 ## Chats
 
 Chat kinds: `direct`, `group` and `channel`. **Direct chats are not unique per
@@ -319,13 +328,24 @@ Cursor pagination on `(updated_at, id)` descending. Returns `ChatDto[]` with
 array is populated only for moderators and above; subscribers get `member_count`
 with an empty `members` array.
 
+### POST /v1/chats/{id}/avatar
+
+Multipart `file`; same normalisation as personal avatars (PNG/JPEG → 512×512
+JPEG, ≤ 5 MiB). Owner and admins only; direct chats answer `400`. The file is
+stored with the `chat_avatar` kind and bound to the chat, so it is **not**
+listed in the uploader's `/v1/users/me/avatars` and every member can read it
+via `GET /v1/files/{id}` regardless of the uploader's `privacy.avatar`.
+Returns `ChatDetailDto` and emits `chat.updated`.
+
 ### PATCH /v1/chats/{id}
 
 ```json
 {"title":"New title", "avatar_id":12}
 ```
 
-`{"clear_avatar": true}` clears the chat avatar. A group or channel title must
+`{"clear_avatar": true}` clears the chat avatar. `avatar_id` still accepts a
+file from the caller's personal gallery for older clients; new clients upload
+through `POST /v1/chats/{id}/avatar` instead. A group or channel title must
 be non-empty. Channel-only settings:
 
 ```json
@@ -713,7 +733,9 @@ Multipart form:
 Uploads are rate-limited per user (`RATE_LIMIT_UPLOAD_PER_HOUR`) and capped by a
 per-user storage quota (`MAX_STORAGE_BYTES_PER_USER`). `original_name` (≤ 255
 chars) and `content_type` are sanitised. Run `messenger gc` to delete files that
-no longer have a referrer (orphaned attachments/avatars).
+no longer have a referrer: unreferenced attachments, replaced chat photos, and
+the galleries of deleted accounts. Personal gallery entries are kept until
+deleted through `/v1/users/me/avatars/{id}`.
 
 Response `200`: `{"id":9,"kind":"attachment","content_type":"...","size":123,"original_name":"x.bin","url":"/v1/files/9","created_at":1730000000000}`.
 
@@ -722,8 +744,10 @@ gallery endpoints, so clients can show when each avatar was posted).
 
 ### GET /v1/files/{id}
 
-Owner, or a member of the file's chat. Avatars are visible according to the
-owner's `privacy.avatar` and are hidden when either side has blocked the other.
+Owner, or a member of the file's chat. Personal avatars (`kind=avatar`) are
+visible according to the owner's `privacy.avatar` and are hidden when either
+side has blocked the other. Group and channel photos (`kind=chat_avatar`) are
+readable by any member of their chat regardless of the uploader's privacy.
 Otherwise `404`.
 
 ## E2EE
@@ -1063,8 +1087,9 @@ per-user uploads (`RATE_LIMIT_UPLOAD_PER_HOUR`), E2EE lookups
 (`RATE_LIMIT_E2EE_PER_MIN`), WebSocket frames
 (`RATE_LIMIT_WS_FRAMES_PER_MIN`), prekey bundles per requester/target
 (`RATE_LIMIT_BUNDLE_PER_HOUR`), chat creation
-(`RATE_LIMIT_CHAT_CREATE_PER_HOUR`), avatar uploads
-(`RATE_LIMIT_AVATAR_PER_HOUR`), and anonymous sealed sends per client IP
+(`RATE_LIMIT_CHAT_CREATE_PER_HOUR`), avatar and chat-photo uploads
+(`RATE_LIMIT_AVATAR_PER_HOUR`, with independent per-user buckets), and anonymous
+sealed sends per client IP
 (`RATE_LIMIT_SEALED_PER_MIN`). WebSocket tickets live
 `WS_TICKET_TTL_SECONDS` seconds.
 

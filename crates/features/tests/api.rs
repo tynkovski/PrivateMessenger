@@ -827,6 +827,258 @@ fn multipart_request(
         .unwrap()
 }
 
+/// A valid 1×1 PNG; avatar uploads are decoded and re-encoded, so the bytes
+/// must be a real image.
+const TINY_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
+    5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn avatar_upload_request(uri: &str, token: &str, content: &[u8]) -> Request<Body> {
+    let boundary = "messenger-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"avatar.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(content);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn group_of(router: &axum::Router, owner: &str, mate_id: i64) -> i64 {
+    let (status, body) = call(
+        router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(owner),
+            json!({"kind": "group", "title": "Design", "member_ids": [mate_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    body["id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn a_gallery_upload_never_becomes_the_profile_photo() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+
+    let (status, body) = call(
+        &router,
+        avatar_upload_request("/v1/users/me/avatars", &alice, TINY_PNG),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, body) = call(&router, bearer("GET", "/v1/users/me".to_string(), &alice)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["avatar_id"].is_null(),
+        "an uploaded file must not silently become the profile photo: {body}"
+    );
+
+    let (_, body) = call(
+        &router,
+        bearer("GET", "/v1/users/me/avatars".to_string(), &alice),
+    )
+    .await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_chat_avatar_stays_out_of_the_personal_gallery() {
+    let (router, state, _dir) = test_app_with(Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    })
+    .await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let chat_id = group_of(&router, &alice, bob_id).await;
+    let alice_id = state
+        .store
+        .user_by_login("alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let (status, body) = call(
+        &router,
+        avatar_upload_request(&format!("/v1/chats/{chat_id}/avatar"), &alice, TINY_PNG),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let file_id = body["avatar_id"]
+        .as_i64()
+        .expect("the chat keeps the photo");
+
+    let file = state.store.file_by_id(file_id).await.unwrap().unwrap();
+    assert_eq!(file.kind, "chat_avatar");
+    assert_eq!(file.chat_id, Some(chat_id));
+
+    let (_, body) = call(&router, bearer("GET", "/v1/users/me".to_string(), &alice)).await;
+    assert!(
+        body["avatar_id"].is_null(),
+        "a group photo must not become the uploader's portrait: {body}"
+    );
+    let (_, body) = call(
+        &router,
+        bearer("GET", "/v1/users/me/avatars".to_string(), &alice),
+    )
+    .await;
+    assert!(
+        body.as_array().unwrap().is_empty(),
+        "a group photo must not enter the avatar gallery: {body}"
+    );
+    let (status, _) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{alice_id}/avatars"), &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = call(
+        &router,
+        bearer("GET", format!("/v1/users/{alice_id}/avatars"), &alice),
+    )
+    .await;
+    assert!(body.as_array().unwrap().is_empty());
+
+    // Every member can read the photo even though it is not a gallery item.
+    let (status, _) = call(&router, bearer("GET", format!("/v1/files/{file_id}"), &bob)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, body) = call(&router, bearer("GET", format!("/v1/chats/{chat_id}"), &bob)).await;
+    assert_eq!(body["avatar_id"].as_i64(), Some(file_id));
+}
+
+#[tokio::test]
+async fn gallery_uploads_survive_gc_until_the_account_is_deleted() {
+    let (router, state, _dir) = test_app_with(Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    })
+    .await;
+    let (alice, alice_id) = register(&router, "alice").await;
+
+    let (status, body) = call(
+        &router,
+        avatar_upload_request("/v1/users/me/avatars", &alice, TINY_PNG),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let file_id = body["id"].as_i64().unwrap();
+
+    let orphans = state.store.orphan_files().await.unwrap();
+    assert!(
+        orphans.iter().all(|file| file.id != file_id),
+        "an unselected gallery photo must not be garbage collected"
+    );
+
+    state.store.soft_delete_user(alice_id).await.unwrap();
+    let orphans = state.store.orphan_files().await.unwrap();
+    assert!(
+        orphans.iter().any(|file| file.id == file_id),
+        "a deleted account's gallery must be reclaimed"
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_chat_avatar_orphans_the_old_file() {
+    let (router, state, _dir) = test_app_with(Settings {
+        secret_key: "test-secret".to_string(),
+        ..Settings::default()
+    })
+    .await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let chat_id = group_of(&router, &alice, bob_id).await;
+
+    let (_, body) = call(
+        &router,
+        avatar_upload_request(&format!("/v1/chats/{chat_id}/avatar"), &alice, TINY_PNG),
+    )
+    .await;
+    let old_id = body["avatar_id"].as_i64().unwrap();
+    let (_, body) = call(
+        &router,
+        avatar_upload_request(&format!("/v1/chats/{chat_id}/avatar"), &alice, TINY_PNG),
+    )
+    .await;
+    let new_id = body["avatar_id"].as_i64().unwrap();
+    assert_ne!(old_id, new_id);
+
+    let orphans = state.store.orphan_files().await.unwrap();
+    assert!(
+        orphans.iter().any(|file| file.id == old_id),
+        "the replaced photo is no longer referenced"
+    );
+    assert!(
+        orphans.iter().all(|file| file.id != new_id),
+        "the current chat photo is still referenced"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_avatar_requires_edit_rights() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (bob, bob_id) = register(&router, "bob").await;
+    let chat_id = group_of(&router, &alice, bob_id).await;
+
+    let (status, body) = call(
+        &router,
+        avatar_upload_request(&format!("/v1/chats/{chat_id}/avatar"), &bob, TINY_PNG),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a plain member cannot change the photo: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_chat_has_no_avatar() {
+    let (router, _dir) = test_app().await;
+    let (alice, _) = register(&router, "alice").await;
+    let (_, bob_id) = register(&router, "bob").await;
+    let (status, body) = call(
+        &router,
+        json_request(
+            "POST",
+            "/v1/chats",
+            Some(&alice),
+            json!({"kind": "direct", "member_ids": [bob_id]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let chat_id = body["id"].as_i64().unwrap();
+
+    let (status, _) = call(
+        &router,
+        avatar_upload_request(&format!("/v1/chats/{chat_id}/avatar"), &alice, TINY_PNG),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn bootstrap_creates_admin_when_absent() {
     let settings = Settings {

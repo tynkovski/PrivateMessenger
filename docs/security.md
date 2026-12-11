@@ -18,9 +18,11 @@ This is a backend MVP, not an audited product.
   tokens do not appear in URLs or proxy logs. The `Authorization` header is
   still accepted for non-browser clients.
 - Message bodies are opaque; the server validates size and envelope shape only.
-- File access requires chat membership; avatars honour the owner's privacy flag.
+- File access requires chat membership; personal avatars honour the owner's
+  privacy flag, while group/channel photos are readable by their chat members.
   Uploads have a per-user rate limit and storage quota, and `messenger gc`
-  removes files that are no longer referenced.
+  removes files that are no longer referenced (gallery entries are kept until
+  explicitly deleted or the account is removed).
 - Prekeys are rate-limited per requester/target (default 30/hour) to bound
   one-time-prekey exhaustion, and one-time prekeys are popped atomically so two
   requests never receive the same key. Device key endpoints require a shared

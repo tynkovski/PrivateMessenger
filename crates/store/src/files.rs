@@ -100,15 +100,22 @@ impl Store {
     }
 
     /// Files that no longer have a referrer: attachments that are not bound to
-    /// any message and avatars that are not in use. The caller is responsible
-    /// for removing both the rows and the bytes on disk.
+    /// any message, replaced chat photos, and the galleries of soft-deleted
+    /// accounts. Personal gallery entries of a live account are **not** orphans
+    /// — they are owned by the gallery and removed only through its API.
+    /// The caller is responsible for removing both the rows and the bytes on
+    /// disk.
     pub async fn orphan_files(&self) -> Result<Vec<FileRow>, StoreError> {
         let sql = self.sql(
             "SELECT * FROM files f WHERE \
              (f.kind = 'attachment' AND NOT EXISTS \
                  (SELECT 1 FROM message_attachments ma WHERE ma.file_id = f.id)) \
              OR (f.kind = 'avatar' \
+                 AND NOT EXISTS \
+                     (SELECT 1 FROM users u WHERE u.id = f.owner_id AND u.deleted_at IS NULL) \
                  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_id = f.id) \
+                 AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.avatar_id = f.id)) \
+             OR (f.kind = 'chat_avatar' \
                  AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.avatar_id = f.id))",
         );
         Ok(sqlx::query_as::<sqlx::Any, FileRow>(&sql)

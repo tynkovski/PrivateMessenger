@@ -4,9 +4,10 @@ use crate::auth::Auth;
 use crate::convert::{channel_info_dto, chat_detail_dto, chat_list_dto, member_dto};
 use crate::error::{AppError, Result};
 use crate::events::{self, broadcast_chat};
+use crate::files::avatars::store_avatar_upload;
 use crate::render::{render_last_message, render_messages};
 use crate::state::AppState;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -30,6 +31,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/chats/{id}",
             get(detail).patch(update).delete(delete_chat),
         )
+        .route("/v1/chats/{id}/avatar", post(upload_avatar))
         .route("/v1/chats/{id}/members", get(members).post(add_member))
         .route("/v1/chats/{id}/members/{user_id}", delete(remove_member))
         .route("/v1/chats/{id}/members/{user_id}/role", put(set_role))
@@ -445,6 +447,63 @@ pub async fn update(
         }
         state.store.set_chat_avatar(id, Some(file_id)).await?;
     }
+
+    let chat = load_chat(&state, id).await?;
+    broadcast_chat(
+        &state,
+        id,
+        events::chat_updated(
+            id,
+            &chat.title,
+            chat.avatar_id,
+            chat.username.as_deref(),
+            chat.comments_enabled(),
+        ),
+    )
+    .await?;
+    let member = require_member(&state, id, auth.user.id).await?;
+    let since = history_since(&chat, &member);
+    Ok(Json(
+        detail_for(
+            &state,
+            &chat,
+            auth.user.id,
+            member.role(),
+            since,
+            auth.device_pk,
+        )
+        .await?,
+    ))
+}
+
+/// Uploads a new group or channel photo.
+///
+/// The file is stored with the `chat_avatar` kind and bound to the chat, so it
+/// never appears in the uploader's personal avatar gallery and stays readable
+/// by every member regardless of the uploader's `privacy.avatar`.
+pub async fn upload_avatar(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+    multipart: Multipart,
+) -> Result<Json<ChatDetailDto>> {
+    let member = require_member(&state, id, auth.user.id).await?;
+    if !member.role().can_edit_chat() {
+        return Err(AppError::Forbidden(
+            "only the owner or an admin can edit this chat".to_string(),
+        ));
+    }
+    let chat = load_chat(&state, id).await?;
+    ensure_not_guild_managed(&chat)?;
+    if chat.kind() == ChatKind::Direct {
+        return Err(AppError::BadRequest(
+            "direct chats have no avatar".to_string(),
+        ));
+    }
+
+    let file_id =
+        store_avatar_upload(&state, auth.user.id, "chat_avatar", Some(id), multipart).await?;
+    state.store.set_chat_avatar(id, Some(file_id)).await?;
 
     let chat = load_chat(&state, id).await?;
     broadcast_chat(

@@ -3,7 +3,7 @@
 //! Attachments are opaque bytes; access control is by chat membership.
 //! Avatars are normalised to 512×512 JPEG.
 
-mod avatars;
+pub(crate) mod avatars;
 mod upload;
 
 use crate::auth::Auth;

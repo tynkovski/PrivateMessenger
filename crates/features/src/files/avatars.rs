@@ -44,18 +44,41 @@ pub(super) async fn serve_avatar(
 pub(super) async fn upload_avatar(
     State(state): State<AppState>,
     auth: Auth,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Json<FileDto>> {
-    state.check_rate(
-        &format!("avatar:{}", auth.user.id),
-        state.settings.rate_avatar_per_hour,
-        Duration::from_secs(3600),
-    )?;
     if state.store.count_avatars(auth.user.id).await? >= MAX_AVATARS_PER_USER {
         return Err(AppError::Conflict(format!(
             "avatar gallery is full ({MAX_AVATARS_PER_USER} avatars)"
         )));
     }
+
+    let file_id = store_avatar_upload(&state, auth.user.id, "avatar", None, multipart).await?;
+    let row = state
+        .store
+        .file_by_id(file_id)
+        .await?
+        .ok_or_else(|| AppError::internal("avatar vanished right after creation"))?;
+    Ok(Json(file_dto(&row)))
+}
+
+/// Reads a single `file` field, normalises it to a 512×512 JPEG and stores it as
+/// a new avatar file. The caller owns the `kind` and the optional chat binding:
+/// the personal gallery uses `avatar`, group and channel photos use
+/// `chat_avatar` so they never show up among the user's own portraits.
+pub(crate) async fn store_avatar_upload(
+    state: &AppState,
+    owner_id: i64,
+    kind: &str,
+    chat_id: Option<i64>,
+    mut multipart: Multipart,
+) -> Result<i64> {
+    // Rate limits are scoped by kind so the personal gallery (`avatar`) and
+    // group/channel photos (`chat_avatar`) have independent hourly budgets.
+    state.check_rate(
+        &format!("{kind}:{owner_id}"),
+        state.settings.rate_avatar_per_hour,
+        Duration::from_secs(3600),
+    )?;
 
     let mut bytes: Option<Vec<u8>> = None;
     while let Some(field) = multipart
@@ -113,24 +136,16 @@ pub(super) async fn upload_avatar(
     let file_id = state
         .store
         .insert_file(
-            auth.user.id,
-            "avatar",
+            owner_id,
+            kind,
             &storage_name,
             "avatar.jpg",
             "image/jpeg",
             size,
-            None,
+            chat_id,
         )
         .await?;
-    if auth.user.avatar_id.is_none() {
-        state.store.set_avatar(auth.user.id, Some(file_id)).await?;
-    }
-    let row = state
-        .store
-        .file_by_id(file_id)
-        .await?
-        .ok_or_else(|| AppError::internal("avatar vanished right after creation"))?;
-    Ok(Json(file_dto(&row)))
+    Ok(file_id)
 }
 
 fn process_avatar(bytes: &[u8]) -> Result<Vec<u8>> {
